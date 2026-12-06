@@ -7,6 +7,7 @@
 #include "amx/amx.h"
 
 #include <cctype>
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -172,6 +173,11 @@ static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend
             delete cpu_plan;
             return NULL;
         }
+        /* Pre-touch the scratch pages so the CPU is always their first writer:
+         * xsai workspaces are carved from this buffer, and under Svade an AME
+         * MSC store to a page with PTE D=0 raises a store page fault whose
+         * reported address is stale on the EMU. */
+        memset(cpu_plan->cplan.work_data, 0, cpu_plan->cplan.work_size);
     }
 
     cpu_plan->cplan.abort_callback      = cpu_ctx->abort_callback;
@@ -219,6 +225,8 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
             return GGML_STATUS_ALLOC_FAILED;
         }
         cpu_ctx->work_size = cplan.work_size;
+        /* Same pre-touch as the graph-plan path above. */
+        memset(cpu_ctx->work_data, 0, cpu_ctx->work_size);
     }
     cplan.work_data = (uint8_t *)cpu_ctx->work_data;
 
