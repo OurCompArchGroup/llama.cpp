@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -138,10 +139,10 @@ void xsai_q8_call_init(const xsai_q8_key * key, const xsai_q8_bind * bind,
     parts->b_shape[1] = key->n;
     parts->b_strides[0] = 1;
     parts->b_strides[1] = key->k;
-    parts->scale_shape[0] = key->blocks;
+    parts->scale_shape[0] = 1;
     parts->scale_shape[1] = key->n;
-    parts->scale_strides[0] = 1;
-    parts->scale_strides[1] = key->blocks;
+    parts->scale_strides[0] = key->n;
+    parts->scale_strides[1] = 1;
     parts->c_shape[0] = vector ? key->n : key->m;
     parts->c_shape[1] = key->n;
 
@@ -162,7 +163,7 @@ void xsai_q8_call_init(const xsai_q8_key * key, const xsai_q8_bind * bind,
     parts->inputs[2].data = nullptr;
     parts->inputs[2].device = {kDLCPU, 0};
     parts->inputs[2].ndim = 2;
-    parts->inputs[2].dtype = {kDLFloat, 16, 1};
+    parts->inputs[2].dtype = {kDLFloat, 32, 1};
     parts->inputs[2].shape = parts->scale_shape;
     parts->inputs[2].strides = parts->scale_strides;
 
@@ -174,7 +175,7 @@ void xsai_q8_call_init(const xsai_q8_key * key, const xsai_q8_bind * bind,
 
     parts->params.struct_size = sizeof(parts->params);
     parts->params.abi_version = XSAI_BLAS_ABI_VERSION;
-    parts->params.b_format = XSAI_QUANT_I8_GROUP32;
+    parts->params.b_format = XSAI_QUANT_I8_WHOLE_K;
 
     parts->call.struct_size = sizeof(parts->call);
     parts->call.abi_version = XSAI_BLAS_ABI_VERSION;
@@ -596,6 +597,34 @@ int retire_weight_locked_copy(const void * tensor, std::vector<CacheEntry> * ret
 
 }  // namespace
 
+/* IEEE binary16 bits to binary32; Q8_0 stores the block scale little-endian. */
+static float q8_scale_from_fp16(uint16_t value) {
+    const uint32_t sign = (uint32_t)(value & 0x8000u) << 16;
+    int32_t exponent = (value >> 10) & 0x1fu;
+    uint32_t fraction = value & 0x3ffu;
+    uint32_t bits;
+    if (exponent == 0) {
+        if (fraction == 0) {
+            bits = sign;
+        } else {
+            exponent = 1;
+            while ((fraction & 0x400u) == 0) {
+                fraction <<= 1;
+                --exponent;
+            }
+            fraction &= 0x3ffu;
+            bits = sign | ((uint32_t)(exponent + 112) << 23) | (fraction << 13);
+        }
+    } else if (exponent == 0x1fu) {
+        bits = sign | 0x7f800000u | (fraction << 13);
+    } else {
+        bits = sign | ((uint32_t)(exponent + 112) << 23) | (fraction << 13);
+    }
+    float result;
+    std::memcpy(&result, &bits, sizeof(result));
+    return result;
+}
+
 xsai_status_t xsai_weight_refresh_q8(
     const void * tensor,
     const void * q8_data,
@@ -607,19 +636,21 @@ xsai_status_t xsai_weight_refresh_q8(
     }
     const int64_t blocks = (logical_k + 31) / 32;
     if ((uint64_t)rows > SIZE_MAX / (uint64_t)logical_k ||
-        (uint64_t)rows > SIZE_MAX / ((uint64_t)blocks * sizeof(uint16_t))) {
+        (uint64_t)rows > SIZE_MAX / sizeof(float)) {
         return XSAI_STATUS_INVALID_ARGUMENT;
     }
     const size_t payload_bytes = (size_t)rows * (size_t)logical_k;
-    const size_t scale_bytes = (size_t)rows * (size_t)blocks * sizeof(uint16_t);
+    const size_t scale_bytes = (size_t)rows * sizeof(float);
 
     /*
      * Q8_0 packs one fp16 scale and 32 int8 quants per 34-byte block. The
-     * target I8_GROUP32 layout is [N, K] int8 and [N, ceil(K/32)] fp16, so a
-     * row copy is a block copy: the scale bytes and code bytes move verbatim.
+     * target I8_WHOLE_K layout keeps one int8 code per weight and one fp32
+     * scale per output column over the whole K, so each row is dequantized
+     * and requantized against its own row maximum. The AME whole-K tile then
+     * accumulates the full K extent before a single rescale.
      */
     auto * payload = static_cast<int8_t *>(std::malloc(payload_bytes));
-    auto * scale = static_cast<uint16_t *>(std::malloc(scale_bytes));
+    auto * scale = static_cast<float *>(std::malloc(scale_bytes));
     if (payload == nullptr || scale == nullptr) {
         std::free(payload);
         std::free(scale);
@@ -629,13 +660,44 @@ xsai_status_t xsai_weight_refresh_q8(
     for (int64_t row = 0; row < rows; ++row) {
         const uint8_t * source_row = source + (size_t)row * (size_t)blocks * 34u;
         int8_t * payload_row = payload + (size_t)row * (size_t)logical_k;
-        uint16_t * scale_row = scale + (size_t)row * (size_t)blocks;
+        float amax = 0.0f;
         for (int64_t block = 0; block < blocks; ++block) {
             const uint8_t * source_block = source_row + (size_t)block * 34u;
-            std::memcpy(&scale_row[block], source_block, sizeof(uint16_t));
+            uint16_t scale_bits;
+            std::memcpy(&scale_bits, source_block, sizeof(scale_bits));
+            const float block_scale = q8_scale_from_fp16(scale_bits);
             const int64_t offset = block * 32;
             const int64_t take = logical_k - offset < 32 ? logical_k - offset : 32;
-            std::memcpy(payload_row + offset, source_block + 2, (size_t)take);
+            for (int64_t i = 0; i < take; ++i) {
+                const float value =
+                    block_scale * (float)(int8_t)source_block[2 + i];
+                const float magnitude = std::fabs(value);
+                if (magnitude > amax) {
+                    amax = magnitude;
+                }
+            }
+        }
+        const float row_scale = amax / 127.0f;
+        const float inverse = row_scale != 0.0f ? 1.0f / row_scale : 0.0f;
+        scale[row] = row_scale;
+        for (int64_t block = 0; block < blocks; ++block) {
+            const uint8_t * source_block = source_row + (size_t)block * 34u;
+            uint16_t scale_bits;
+            std::memcpy(&scale_bits, source_block, sizeof(scale_bits));
+            const float block_scale = q8_scale_from_fp16(scale_bits);
+            const int64_t offset = block * 32;
+            const int64_t take = logical_k - offset < 32 ? logical_k - offset : 32;
+            for (int64_t i = 0; i < take; ++i) {
+                float code =
+                    block_scale * (float)(int8_t)source_block[2 + i] * inverse;
+                code = std::roundf(code);
+                if (code > 127.0f) {
+                    code = 127.0f;
+                } else if (code < -127.0f) {
+                    code = -127.0f;
+                }
+                payload_row[offset + i] = (int8_t)code;
+            }
         }
     }
 
@@ -656,8 +718,8 @@ xsai_status_t xsai_weight_refresh_q8(
 
     int64_t payload_shape[2] = {logical_k, rows};
     int64_t payload_strides[2] = {1, logical_k};
-    int64_t scale_shape[2] = {blocks, rows};
-    int64_t scale_strides[2] = {1, blocks};
+    int64_t scale_shape[2] = {1, rows};
+    int64_t scale_strides[2] = {rows, 1};
     DLTensor payload_tensor{};
     payload_tensor.data = payload;
     payload_tensor.device = {kDLCPU, 0};
@@ -669,7 +731,7 @@ xsai_status_t xsai_weight_refresh_q8(
     scale_tensor.data = scale;
     scale_tensor.device = {kDLCPU, 0};
     scale_tensor.ndim = 2;
-    scale_tensor.dtype = {kDLFloat, 16, 1};
+    scale_tensor.dtype = {kDLFloat, 32, 1};
     scale_tensor.shape = scale_shape;
     scale_tensor.strides = scale_strides;
     xsai_weight_desc_t desc{};
@@ -677,7 +739,7 @@ xsai_status_t xsai_weight_refresh_q8(
     desc.abi_version = XSAI_BLAS_ABI_VERSION;
     desc.payload = &payload_tensor;
     desc.scale = &scale_tensor;
-    desc.format = XSAI_QUANT_I8_GROUP32;
+    desc.format = XSAI_QUANT_I8_WHOLE_K;
     desc.generation = generation;
     desc.native_capabilities = XSAI_CAP_AME;
 

@@ -5,6 +5,7 @@
 #include "ggml-backend-impl.h"
 #include "ggml-cpu-impl.h"
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -243,6 +244,421 @@ static void test_q8_work_and_compute() {
     std::free(gemm_scratch);
 }
 
+static void test_bf16_work_and_compute() {
+    constexpr int64_t K = 32;
+    constexpr int64_t N = 128;
+    constexpr int64_t M = 64;
+
+    alignas(64) static ggml_bf16_t weight_data[N * K];
+    static float act_data[K * M];
+    static float out_data[N * M];
+    for (int i = 0; i < N * K; ++i) {
+        weight_data[i].bits = 0x3f80; /* bf16 1.0 */
+    }
+    for (int i = 0; i < K * M; ++i) {
+        act_data[i] = 2.f;
+    }
+    for (int i = 0; i < N * M; ++i) {
+        out_data[i] = -1.f;
+    }
+
+    ggml_tensor weight;
+    std::memset(&weight, 0, sizeof(weight));
+    weight.type = GGML_TYPE_BF16;
+    weight.ne[0] = K;
+    weight.ne[1] = N;
+    weight.ne[2] = 1;
+    weight.ne[3] = 1;
+    weight.nb[0] = sizeof(ggml_bf16_t);
+    weight.nb[1] = K * sizeof(ggml_bf16_t);
+    weight.nb[2] = N * weight.nb[1];
+    weight.nb[3] = weight.nb[2];
+    weight.data = weight_data;
+
+    ggml_tensor activation;
+    ggml_tensor dst;
+    fill_f32(&activation, K, M, act_data);
+    fill_f32(&dst, N, M, out_data);
+    dst.op = GGML_OP_MUL_MAT;
+    dst.src[0] = &weight;
+    dst.src[1] = &activation;
+
+    /* A bf16 weight with k % 32 == 0, n % 128 == 0, m >= 64 hands off. */
+    const uint64_t created_before = xsai_plan_create_count();
+    size_t bytes = 0;
+    const bool planned = xsai_backend_work_size(1, &dst, bytes);
+    expect(planned, "bf16 work_size creates a plan");
+    if (!planned) {
+        return;
+    }
+    expect(xsai_plan_create_count() == created_before + 1, "bf16 plan-create counted");
+    /* bf16 rides the general plan cache, not the q8 one. */
+    expect(xsai_plan_cached_op(&dst) == (xsai_op_type_t) -1, "bf16 plan is a general plan");
+    size_t again = 0;
+    expect(xsai_backend_work_size(1, &dst, again), "second bf16 work_size hits");
+    expect(xsai_plan_create_count() == created_before + 1, "second bf16 work_size does not create");
+
+    ggml_compute_params params = {};
+    params.ith = 0;
+    params.nth = 1;
+    void * scratch = nullptr;
+    if (bytes) {
+        if (posix_memalign(&scratch, 64, bytes) != 0) {
+            scratch = nullptr;
+        }
+        params.wdata = scratch;
+    }
+    params.wsize = bytes;
+    const uint64_t executed_before = xsai_plan_execute_count();
+    expect(xsai_backend_compute(&params, &dst), "bf16 compute executes");
+    bool all_full = true;
+    for (int i = 0; i < N * M; ++i) {
+        if (out_data[i] != 64.f) { /* one K of 1.0 x 2.0 */
+            all_full = false;
+            break;
+        }
+    }
+    expect(all_full, "bf16 compute wrote every row and column");
+    expect(xsai_backend_compute(&params, &dst), "second bf16 compute reuses the plan");
+    expect(xsai_plan_execute_count() == executed_before + 2, "two bf16 executes share one plan");
+    std::free(scratch);
+
+    /* A node outside the handoff gates stays off the general plan path. The
+     * library reference would accept these shapes, so a false here is the
+     * adapter gate, not a plan failure. */
+    size_t declined = 123;
+    dst.ne[1] = 32;
+    dst.nb[1] = sizeof(float);
+    dst.nb[2] = sizeof(float) * 32;
+    dst.nb[3] = dst.nb[2];
+    activation.ne[1] = 32;
+    activation.nb[1] = K * sizeof(float);
+    activation.nb[2] = activation.nb[1] * 32;
+    activation.nb[3] = activation.nb[2];
+    expect(!xsai_backend_work_size(1, &dst, declined), "bf16 m < 64 declines");
+    expect(!xsai_backend_compute(&params, &dst), "bf16 m < 64 compute falls back");
+    activation.ne[1] = M;
+    activation.nb[1] = K * sizeof(float);
+    activation.nb[2] = activation.nb[1] * M;
+    activation.nb[3] = activation.nb[2];
+    dst.ne[1] = M;
+    dst.nb[1] = sizeof(float);
+    dst.nb[2] = sizeof(float) * M;
+    dst.nb[3] = dst.nb[2];
+
+    dst.ne[0] = 64;
+    weight.ne[1] = 64;
+    expect(!xsai_backend_work_size(1, &dst, declined), "bf16 n % 128 != 0 declines");
+    dst.ne[0] = N;
+    weight.ne[1] = N;
+
+    weight.ne[0] = 16;
+    weight.nb[1] = 16 * sizeof(ggml_bf16_t);
+    weight.nb[2] = N * weight.nb[1];
+    weight.nb[3] = weight.nb[2];
+    activation.ne[0] = 16;
+    activation.nb[1] = 16 * sizeof(float);
+    activation.nb[2] = activation.nb[1] * M;
+    activation.nb[3] = activation.nb[2];
+    dst.src[0] = &weight;
+    dst.src[1] = &activation;
+    expect(!xsai_backend_work_size(1, &dst, declined), "bf16 k % 32 != 0 declines");
+    weight.ne[0] = K;
+    weight.nb[1] = K * sizeof(ggml_bf16_t);
+    weight.nb[2] = N * weight.nb[1];
+    weight.nb[3] = weight.nb[2];
+    activation.ne[0] = K;
+    activation.nb[1] = K * sizeof(float);
+    activation.nb[2] = activation.nb[1] * M;
+    activation.nb[3] = activation.nb[2];
+
+    weight.data = (char *) weight_data + sizeof(ggml_bf16_t);
+    expect(!xsai_backend_work_size(1, &dst, declined), "unaligned bf16 weight declines");
+    weight.data = weight_data;
+}
+
+/* ---- FLASH_ATTN_EXT handoff -------------------------------------------- */
+
+/* Sets a permuted {D, N, H, B} view over contiguous [B][N][H][D] memory,
+ * the layout ggml_permute(0, 2, 1, 3) gives q/k/v in the llama graph. */
+static void fill_fa_view(ggml_tensor * tensor, enum ggml_type type,
+                         int64_t d, int64_t n, int64_t h, int64_t b,
+                         void * data) {
+    std::memset(tensor, 0, sizeof(*tensor));
+    tensor->type = type;
+    const size_t es = type == GGML_TYPE_F32 ? sizeof(float) : sizeof(ggml_fp16_t);
+    tensor->ne[0] = d;
+    tensor->ne[1] = n;
+    tensor->ne[2] = h;
+    tensor->ne[3] = b;
+    tensor->nb[0] = es;
+    tensor->nb[1] = es * (size_t) h * (size_t) d;
+    tensor->nb[2] = es * (size_t) d;
+    tensor->nb[3] = es * (size_t) n * (size_t) h * (size_t) d;
+    tensor->data = data;
+}
+
+static char * fa_at(ggml_tensor * tensor, int64_t b, int64_t n, int64_t h,
+                    int64_t d) {
+    return (char *) tensor->data + (size_t) b * tensor->nb[3] +
+           (size_t) n * tensor->nb[1] + (size_t) h * tensor->nb[2] +
+           (size_t) d * tensor->nb[0];
+}
+
+static float fa_get_f32(ggml_tensor * tensor, int64_t b, int64_t n, int64_t h,
+                        int64_t d) {
+    return *(const float *) fa_at(tensor, b, n, h, d);
+}
+
+/* ggml_flash_attn_ext returns a permuted result with ggml axes {D, H, N, B}
+ * (ggml.h: res [n_embd_v, n_head, n_batch, ne3]), so the DLPack [B, H, N, D]
+ * view reads ggml axes {3, 1, 2, 0}. */
+static void fill_fa_output(ggml_tensor * tensor, int64_t dv, int64_t hq,
+                           int64_t nq, int64_t bq, void * data) {
+    std::memset(tensor, 0, sizeof(*tensor));
+    tensor->type = GGML_TYPE_F32;
+    tensor->ne[0] = dv;
+    tensor->ne[1] = hq;
+    tensor->ne[2] = nq;
+    tensor->ne[3] = bq;
+    tensor->nb[0] = sizeof(float);
+    tensor->nb[1] = sizeof(float) * (size_t) dv;
+    tensor->nb[2] = tensor->nb[1] * (size_t) hq;
+    tensor->nb[3] = tensor->nb[2] * (size_t) nq;
+    tensor->data = data;
+}
+
+static float fa_out_get_f32(ggml_tensor * tensor, int64_t b, int64_t n,
+                            int64_t h, int64_t d) {
+    return *(const float *) ((const char *) tensor->data +
+        (size_t) b * tensor->nb[3] + (size_t) n * tensor->nb[2] +
+        (size_t) h * tensor->nb[1] + (size_t) d * tensor->nb[0]);
+}
+
+static void fa_set_f16(ggml_tensor * tensor, int64_t b, int64_t n, int64_t h,
+                       int64_t d, float value) {
+    *(ggml_fp16_t *) fa_at(tensor, b, n, h, d) = GGML_FP32_TO_FP16(value);
+}
+
+static void fill_fa_mask(ggml_tensor * tensor, int64_t nkv, int64_t nq,
+                         int64_t hm, int64_t bm, void * data) {
+    std::memset(tensor, 0, sizeof(*tensor));
+    tensor->type = GGML_TYPE_F16;
+    tensor->ne[0] = nkv;
+    tensor->ne[1] = nq;
+    tensor->ne[2] = hm;
+    tensor->ne[3] = bm;
+    tensor->nb[0] = sizeof(ggml_fp16_t);
+    tensor->nb[1] = nkv * tensor->nb[0];
+    tensor->nb[2] = nq * tensor->nb[1];
+    tensor->nb[3] = hm * tensor->nb[2];
+    tensor->data = data;
+}
+
+static void set_fa_params(ggml_tensor * op, float scale, float max_bias,
+                          float softcap, int32_t prec) {
+    std::memset(op->op_params, 0, sizeof(op->op_params));
+    ((float *) op->op_params)[0] = scale;
+    ((float *) op->op_params)[1] = max_bias;
+    ((float *) op->op_params)[2] = softcap;
+    ((int32_t *) op->op_params)[3] = prec;
+}
+
+static void test_flash_attn_work_and_compute() {
+    constexpr int64_t Bq = 2, Hq = 4, Nq = 2, DK = 2;
+    constexpr int64_t Bkv = 2, Hkv = 2, Nkv = 2, DV = 2;
+
+    alignas(64) static float q_data[Bq * Nq * Hq * DK];
+    alignas(64) static ggml_fp16_t k_data[Bkv * Nkv * Hkv * DK];
+    alignas(64) static ggml_fp16_t v_data[Bkv * Nkv * Hkv * DV];
+    alignas(64) static ggml_fp16_t mask_data[Nq * Nkv];
+    alignas(64) static float sink_data[Hq];
+    alignas(64) static float out_data[Bq * Nq * Hq * DV];
+
+    ggml_tensor q;
+    ggml_tensor k;
+    ggml_tensor v;
+    ggml_tensor mask;
+    ggml_tensor sinks;
+    ggml_tensor dst;
+
+    /* Unique per (batch, kv head, kv, d) so a wrong axis mapping shows up in
+     * the output; 0.5-sized steps keep every value exact in fp16. */
+    fill_fa_view(&q, GGML_TYPE_F32, DK, Nq, Hq, Bq, q_data);
+    fill_fa_view(&k, GGML_TYPE_F16, DK, Nkv, Hkv, Bkv, k_data);
+    fill_fa_view(&v, GGML_TYPE_F16, DV, Nkv, Hkv, Bkv, v_data);
+    fill_fa_output(&dst, DV, Hq, Nq, Bq, out_data);
+    for (int64_t i = 0; i < Bq * Nq * Hq * DK; ++i) {
+        q_data[i] = 1.f;
+    }
+    for (int64_t i = 0; i < Bkv * Nkv * Hkv * DK; ++i) {
+        k_data[i] = GGML_FP32_TO_FP16(1.f);
+    }
+    for (int64_t b = 0; b < Bkv; ++b) {
+        for (int64_t n = 0; n < Nkv; ++n) {
+            for (int64_t h = 0; h < Hkv; ++h) {
+                for (int64_t d = 0; d < DV; ++d) {
+                    fa_set_f16(&v, b, n, h, d,
+                               100.f * b + 10.f * h + 1.f * n + 0.5f * d);
+                }
+            }
+        }
+    }
+    for (int64_t i = 0; i < Bq * Nq * Hq * DV; ++i) {
+        out_data[i] = -7.f;
+    }
+
+    /* scale = 0 makes every score equal, so the output is the uniform
+     * softmax average over KV. The expected value pins the [B, H, N, D]
+     * mapping of q/k/v/dst and the batch/head -> KV mapping. */
+    dst.op = GGML_OP_FLASH_ATTN_EXT;
+    dst.src[0] = &q;
+    dst.src[1] = &k;
+    dst.src[2] = &v;
+    dst.src[3] = nullptr;
+    dst.src[4] = nullptr;
+    set_fa_params(&dst, 0.f, 0.f, 0.f, GGML_PREC_F32);
+
+    xsai_plan_cache_clear();
+    xsai_plan_cache_reset_counts();
+    xsai_observe_reset();
+
+    size_t bytes = 0;
+    const bool planned = xsai_backend_work_size(1, &dst, bytes);
+    expect(planned, "fa work_size creates a plan");
+    if (!planned) {
+        return;
+    }
+    expect(bytes > 0, "fa workspace is nonzero");
+    expect(xsai_plan_cached_op(&dst) == (xsai_op_type_t) -1, "fa plan is a general plan");
+    const uint64_t created = xsai_plan_create_count();
+    size_t again = 0;
+    expect(xsai_backend_work_size(1, &dst, again), "second fa work_size hits");
+    expect(again == bytes, "fa workspace is stable across calls");
+    expect(xsai_plan_create_count() == created, "second fa work_size does not create");
+
+    void * scratch = nullptr;
+    if (posix_memalign(&scratch, 64, bytes) != 0) {
+        scratch = nullptr;
+    }
+    expect(scratch != nullptr, "fa workspace allocated");
+    ggml_compute_params params = {};
+    params.ith = 0;
+    params.nth = 1;
+    params.wdata = scratch;
+    params.wsize = bytes;
+
+    expect(xsai_backend_compute(&params, &dst), "fa compute executes");
+    bool mapping_ok = true;
+    for (int64_t b = 0; b < Bq; ++b) {
+        for (int64_t h = 0; h < Hq; ++h) {
+            for (int64_t i = 0; i < Nq; ++i) {
+                for (int64_t d = 0; d < DV; ++d) {
+                    const float want = 100.f * b + 10.f * (h / 2) + 0.5f + 0.5f * d;
+                    if (std::fabs(fa_out_get_f32(&dst, b, i, h, d) - want) > 1e-3f) {
+                        mapping_ok = false;
+                    }
+                }
+            }
+        }
+    }
+    expect(mapping_ok, "fa q/k/v/dst axis mapping matches the uniform mean");
+
+    for (int64_t i = 0; i < Bq * Nq * Hq * DV; ++i) {
+        out_data[i] = -7.f;
+    }
+    const uint64_t executed_before = xsai_plan_execute_count();
+    expect(xsai_backend_compute(&params, &dst), "second fa compute reuses the plan");
+    expect(xsai_plan_execute_count() == executed_before + 1, "two fa executes share one plan");
+
+    /* Mask [Nkv, Nq, 1, 1] over F16: row i keeps KV i and hides the other
+     * column, which pins the mask's batch/head/Nq/Nkv axes. */
+    fill_fa_mask(&mask, Nkv, Nq, 1, 1, mask_data);
+    for (int64_t i = 0; i < Nq; ++i) {
+        for (int64_t j = 0; j < Nkv; ++j) {
+            mask_data[i * Nkv + j] = GGML_FP32_TO_FP16(j == i ? 0.f : -10000.f);
+        }
+    }
+    dst.src[3] = &mask;
+    size_t mask_bytes = 0;
+    expect(xsai_backend_work_size(1, &dst, mask_bytes), "fa mask work_size creates a plan");
+    expect(mask_bytes == bytes, "fa mask workspace matches the no-mask size");
+    expect(xsai_backend_compute(&params, &dst), "fa mask compute executes");
+    bool mask_ok = true;
+    for (int64_t b = 0; b < Bq; ++b) {
+        for (int64_t h = 0; h < Hq; ++h) {
+            for (int64_t i = 0; i < Nq; ++i) {
+                for (int64_t d = 0; d < DV; ++d) {
+                    const float want = 100.f * b + 10.f * (h / 2) + 1.f * i + 0.5f * d;
+                    if (std::fabs(fa_out_get_f32(&dst, b, i, h, d) - want) > 1e-3f) {
+                        mask_ok = false;
+                    }
+                }
+            }
+        }
+    }
+    expect(mask_ok, "fa mask axes select the intended KV entry");
+
+    /* F32 sinks [Hq] add one more exp(0 - 0) = 1 term to the denominator. */
+    dst.src[3] = nullptr;
+    fill_f32(&sinks, Hq, 1, sink_data);
+    for (int64_t h = 0; h < Hq; ++h) {
+        sink_data[h] = 0.f;
+    }
+    dst.src[4] = &sinks;
+    size_t sink_bytes = 0;
+    expect(xsai_backend_work_size(1, &dst, sink_bytes), "fa sinks work_size creates a plan");
+    expect(sink_bytes == bytes, "fa sinks workspace matches the no-sink size");
+    expect(xsai_backend_compute(&params, &dst), "fa sinks compute executes");
+    bool sink_ok = true;
+    for (int64_t b = 0; b < Bq; ++b) {
+        for (int64_t h = 0; h < Hq; ++h) {
+            for (int64_t i = 0; i < Nq; ++i) {
+                for (int64_t d = 0; d < DV; ++d) {
+                    const float want =
+                        (2.f * (100.f * b + 10.f * (h / 2) + 0.5f * d) + 1.f) / 3.f;
+                    if (std::fabs(fa_out_get_f32(&dst, b, i, h, d) - want) > 1e-3f) {
+                        sink_ok = false;
+                    }
+                }
+            }
+        }
+    }
+    expect(sink_ok, "fa sinks merge into the softmax denominator");
+    dst.src[4] = nullptr;
+
+    std::free(scratch);
+
+    /* Nodes outside the handoff subset decline and leave the output alone.
+     * The library 4-D mode would also reject most of these, so a false here
+     * is the adapter gate, not a plan failure. */
+    size_t declined = 123;
+    k.type = GGML_TYPE_F32;
+    expect(!xsai_backend_work_size(1, &dst, declined), "fa f32 K/V declines");
+    out_data[0] = -7.f;
+    expect(!xsai_backend_compute(&params, &dst), "fa f32 K/V compute falls back");
+    expect(out_data[0] == -7.f, "fa fallback does not write the output");
+    k.type = GGML_TYPE_F16;
+
+    v.nb[0] = sizeof(float);
+    expect(!xsai_backend_work_size(1, &dst, declined), "fa transposed V declines");
+    v.nb[0] = sizeof(ggml_fp16_t);
+
+    mask.type = GGML_TYPE_F32;
+    dst.src[3] = &mask;
+    expect(!xsai_backend_work_size(1, &dst, declined), "fa f32 mask declines");
+    mask.type = GGML_TYPE_F16;
+    dst.src[3] = nullptr;
+
+    set_fa_params(&dst, 0.f, 1.f, 0.f, GGML_PREC_F32);
+    expect(!xsai_backend_work_size(1, &dst, declined), "fa max_bias without mask declines");
+    set_fa_params(&dst, 0.f, 0.f, 0.f, GGML_PREC_F32);
+
+    set_fa_params(&dst, 0.f, 0.f, 0.f, 5);
+    expect(!xsai_backend_work_size(1, &dst, declined), "fa unknown precision declines");
+    set_fa_params(&dst, 0.f, 0.f, 0.f, GGML_PREC_F32);
+}
+
 static void test_placement_probe() {
     ggml_backend_buffer_type dummy_buft = {};
     ggml_backend_buffer dummy = {};
@@ -306,6 +722,8 @@ int main() {
     test_add_reuses_plan();
     test_fallback_does_not_write();
     test_q8_work_and_compute();
+    test_bf16_work_and_compute();
+    test_flash_attn_work_and_compute();
     test_placement_probe();
     xsai_plan_cache_clear();
     if (g_failures) {

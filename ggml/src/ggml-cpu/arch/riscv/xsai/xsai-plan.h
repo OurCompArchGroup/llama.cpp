@@ -6,7 +6,7 @@
 #include <stdint.h>
 
 /*
- * Stable identity of one GEMM plan over a Q8_0-derived I8_GROUP32 weight.
+ * Stable identity of one GEMM plan over a Q8_0-derived I8_WHOLE_K weight.
  * The cache identity is the template call fingerprint: it covers the
  * operator, both counts, every tensor's metadata, the params, the prepared
  * weight fingerprint, and the dispatch options, while ignoring data pointers
@@ -19,7 +19,7 @@ struct xsai_q8_key {
     int64_t m;              /* 1 for the vector form */
     int64_t k;
     int64_t n;
-    int64_t blocks;         /* ceil(k / 32) */
+    int64_t blocks;         /* ceil(k / 32), the Q8_0 block count */
     uint64_t weight_generation;
     /* Tensor whose converted bytes this plan executes. The adapter owns the
      * payload and scale storage; prepared_weight is the xsai handle, not a
@@ -94,12 +94,14 @@ void xsai_plan_cache_clear(void);
 size_t xsai_plan_cache_live(void);
 
 /*
- * Q8_0 bytes -> I8_GROUP32 weight plan. Load-time conversion copies the int8
- * codes and the fp16 block scales verbatim into adapter-owned [N, K] and
- * [N, ceil(K/32)] buffers; nothing is requantized. Retires op plans for this
- * tensor, waits until their execute calls return, destroys those op plans,
- * destroys the previous weight plan, then prepares a new one. The arena and
- * the converted buffers are owned here. xsai destroy does not free them.
+ * Q8_0 bytes -> I8_WHOLE_K weight plan. Load-time conversion dequantizes the
+ * fp16 block scales and int8 codes, then requantizes every row against its
+ * own maximum into adapter-owned [N, K] int8 codes and [N] fp32 scales; the
+ * AME whole-K tile accumulates the full K before one rescale. Retires op
+ * plans for this tensor, waits until their execute calls return, destroys
+ * those op plans, destroys the previous weight plan, then prepares a new one.
+ * The arena and the converted buffers are owned here. xsai destroy does not
+ * free them.
  */
 xsai_status_t xsai_weight_refresh_q8(
     const void * tensor,

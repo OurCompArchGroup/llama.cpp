@@ -254,7 +254,8 @@ int main() {
                XSAI_STATUS_SUCCESS,
            "refreshed prepared weight executes");
 
-    /* Verbatim copy: code 3 with fp16 scale 0.5 gives 3 * 0.5 * K. */
+    /* Per-row requantization: code 3 with fp16 scale 0.5 dequantizes to 1.5,
+     * becomes row scale 1.5/127 with code 127, and the product is 1.5 * K. */
     int scale_tensor = 0;
     const int64_t scale_k = 40;
     uint8_t scale_packed[2 * 34];
@@ -288,7 +289,7 @@ int main() {
     expect(xsai_q8_cache_execute(scale_plan, &scaled, &scale_bind) ==
                XSAI_STATUS_SUCCESS &&
                scale_out == 3.0f * 0.5f * (float) scale_k,
-           "codes and fp16 scales are copied verbatim");
+           "whole-K requantization preserves the dequantized product");
 
     const size_t live_before = xsai_plan_cache_live();
     const void * keep[] = {&other_op};
