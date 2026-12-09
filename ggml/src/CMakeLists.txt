@@ -497,6 +497,7 @@ if (GGML_XSAI_BACKEND AND GGML_XSAI_BACKEND_TESTS AND NOT GGML_SYSTEM_ARCH STREQ
         "${GGML_XSAI_TEST_DIR}/xsai-observe.cpp")
     ggml_add_xsai_test(xsai-backend-test
         "${GGML_XSAI_TEST_DIR}/xsai-backend.cpp"
+        "${GGML_XSAI_TEST_DIR}/xsai-backend-config.cpp"
         "${GGML_XSAI_TEST_DIR}/xsai-plan.cpp"
         "${GGML_XSAI_TEST_DIR}/xsai-observe.cpp"
         "${GGML_XSAI_TEST_DIR}/xsai-fusion.cpp")

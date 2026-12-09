@@ -498,6 +498,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 ggml-cpu/arch/riscv/xsai/xsai-observe.h
                 ggml-cpu/arch/riscv/xsai/xsai-fusion.cpp
                 ggml-cpu/arch/riscv/xsai/xsai-fusion.h
+                ggml-cpu/arch/riscv/xsai/xsai-backend-config.cpp
                 ggml-cpu/arch/riscv/xsai/xsai-backend.cpp
                 ggml-cpu/arch/riscv/xsai/xsai-backend.h)
             message(STATUS "RISC-V xsai-blas backend: ${XSAI_BLAS_LIBRARY}")
@@ -629,6 +630,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             ggml-cpu/arch/riscv/xsai/xsai-observe.h
             ggml-cpu/arch/riscv/xsai/xsai-fusion.cpp
             ggml-cpu/arch/riscv/xsai/xsai-fusion.h
+            ggml-cpu/arch/riscv/xsai/xsai-backend-config.cpp
             ggml-cpu/arch/riscv/xsai/xsai-backend.cpp
             ggml-cpu/arch/riscv/xsai/xsai-backend.h)
         message(STATUS "xsai ggml backend (host reference/generic): ${XSAI_BLAS_LIBRARY}")

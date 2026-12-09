@@ -102,62 +102,36 @@ std::atomic<uint64_t> g_q8_foreign_declines{0};
 std::atomic<uint64_t> g_bf16_claims{0};
 std::atomic<uint64_t> g_bf16_declines{0};
 
-bool env_disabled(const char * name) {
-    const char * value = std::getenv(name);
-    return value != nullptr &&
-        (std::strcmp(value, "0") == 0 || std::strcmp(value, "false") == 0 ||
-         std::strcmp(value, "off") == 0 || std::strcmp(value, "no") == 0);
-}
-
 bool backend_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        cached = env_disabled("XSAI_GGML_BACKEND") ? 0 : 1;
-        if (cached) {
-            xsai_observe_set_enabled(1);
-        }
-    }
-    return cached != 0;
+    const uint64_t route_features =
+        XSAI_BACKEND_FEATURE_Q8 |
+        XSAI_BACKEND_FEATURE_BF16 |
+        XSAI_BACKEND_FEATURE_FLASH_ATTENTION;
+    return (xsai_backend_enabled_features() & route_features) != 0;
 }
 
-/* Q8 weight placement and execution switch. Off keeps Q8_0 MUL_MAT on AME/CPU. */
+bool feature_enabled(enum xsai_backend_feature feature) {
+    return (xsai_backend_enabled_features() & (uint64_t) feature) != 0;
+}
+
+/* Q8 weight placement and execution. Disabled keeps Q8_0 MUL_MAT on AME/CPU. */
 bool q8_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        cached = env_disabled("XSAI_GGML_Q8") ? 0 : 1;
-    }
-    return cached != 0;
+    return feature_enabled(XSAI_BACKEND_FEATURE_Q8);
 }
 
-/* BF16 weight x fp32 activation handoff switch. Off keeps BF16 MUL_MAT on the
- * AME backend's own kernel. */
+/* BF16 weight x fp32 activation. Disabled keeps BF16 MUL_MAT on AME. */
 bool bf16_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        cached = env_disabled("XSAI_GGML_BF16") ? 0 : 1;
-    }
-    return cached != 0;
+    return feature_enabled(XSAI_BACKEND_FEATURE_BF16);
 }
 
-/* FLASH_ATTN_EXT handoff switch. Off keeps the node on the AME/CPU
- * implementation (the AME fast path still runs inside the CPU dispatch). */
+/* FLASH_ATTN_EXT routing. Disabled keeps the node on the AME/CPU path. */
 bool fa_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        cached = env_disabled("XSAI_GGML_FA") ? 0 : 1;
-    }
-    return cached != 0;
+    return feature_enabled(XSAI_BACKEND_FEATURE_FLASH_ATTENTION);
 }
 
-/* One-shot numerical check of the first claimed FLASH_ATTN_EXT node. Off by
- * default; any non-false value enables it. */
+/* One-shot numerical check of the first claimed FLASH_ATTN_EXT node. */
 bool fa_validate_enabled() {
-    static int cached = -1;
-    if (cached < 0) {
-        const char * value = std::getenv("XSAI_GGML_FA_VALIDATE");
-        cached = value != nullptr && !env_disabled("XSAI_GGML_FA_VALIDATE") ? 1 : 0;
-    }
-    return cached != 0;
+    return feature_enabled(XSAI_BACKEND_FEATURE_FLASH_VALIDATE);
 }
 
 /*
@@ -950,7 +924,8 @@ double fa_load(const ggml_tensor * tensor, int64_t b, int64_t h, int64_t n, int6
 }
 
 /*
- * XSAI_GGML_FA_VALIDATE: compare the first claimed FLASH_ATTN_EXT node's
+ * XSAI_BACKEND_FEATURE_FLASH_VALIDATE: compare the first claimed
+ * FLASH_ATTN_EXT node's
  * xsai output against an independent scalar reference and print the NMSE
  * (threshold 5e-4, the same budget the AME FA validation uses).
  *

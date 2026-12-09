@@ -37,6 +37,64 @@ static void fill_f32(ggml_tensor * tensor, int64_t n0, int64_t n1, void * data) 
     tensor->data = data;
 }
 
+static void test_backend_config() {
+    xsai_backend_config_t config = {};
+    xsai_backend_config_default(&config);
+    expect(config.struct_size == sizeof(config), "backend config default has current size");
+    expect(config.abi_version == XSAI_BACKEND_CONFIG_ABI_VERSION,
+           "backend config default has current ABI");
+    expect((config.enabled_features & XSAI_BACKEND_FEATURE_Q8) != 0,
+           "backend config default enables Q8");
+    expect((config.enabled_features & XSAI_BACKEND_FEATURE_BF16) != 0,
+           "backend config default enables BF16");
+    expect((config.enabled_features & XSAI_BACKEND_FEATURE_FLASH_ATTENTION) != 0,
+           "backend config default enables FlashAttention");
+    expect((config.enabled_features & XSAI_BACKEND_FEATURE_FLASH_VALIDATE) == 0,
+           "backend config default disables validation");
+    expect((config.enabled_features & XSAI_BACKEND_FEATURE_OBSERVE) == 0,
+           "backend config default disables observation");
+
+    config.enabled_features = XSAI_BACKEND_FEATURE_Q8 | XSAI_BACKEND_FEATURE_OBSERVE;
+    expect(xsai_backend_config_set(&config), "backend config accepts supported features");
+    expect(xsai_observe_enabled() == 1, "backend config enables explicit observation");
+
+    xsai_backend_config_t actual = {};
+    xsai_backend_config_get(&actual);
+    expect(actual.enabled_features == config.enabled_features,
+           "backend config get returns initialized features");
+
+    xsai_backend_config_t invalid = config;
+    invalid.abi_version += 1;
+    expect(!xsai_backend_config_set(&invalid), "backend config rejects an incompatible ABI");
+    invalid = config;
+    invalid.enabled_features |= UINT64_C(1) << 63;
+    expect(!xsai_backend_config_set(&invalid), "backend config rejects unknown features");
+
+    ggml_tensor lhs;
+    ggml_tensor rhs;
+    ggml_tensor dst;
+    float lhs_data[1] = {1.f};
+    float rhs_data[1] = {2.f};
+    float dst_data[1] = {0.f};
+    fill_f32(&lhs, 1, 1, lhs_data);
+    fill_f32(&rhs, 1, 1, rhs_data);
+    fill_f32(&dst, 1, 1, dst_data);
+    dst.op = GGML_OP_ADD;
+    dst.src[0] = &lhs;
+    dst.src[1] = &rhs;
+
+    config.enabled_features = 0;
+    expect(xsai_backend_config_set(&config), "backend config accepts disabled routing");
+    size_t bytes = 123;
+    expect(!xsai_backend_work_size(1, &dst, bytes),
+           "backend config with no route features declines the graph");
+    expect(bytes == 123, "disabled routing leaves caller state untouched");
+
+    xsai_backend_config_default(&config);
+    expect(xsai_backend_config_set(&config), "backend config restores defaults");
+    expect(xsai_observe_enabled() == 0, "backend config default disables observation");
+}
+
 static void test_add_reuses_plan() {
     ggml_tensor lhs;
     ggml_tensor rhs;
@@ -719,6 +777,7 @@ static void test_placement_probe() {
 }
 
 int main() {
+    test_backend_config();
     test_add_reuses_plan();
     test_fallback_does_not_write();
     test_q8_work_and_compute();
