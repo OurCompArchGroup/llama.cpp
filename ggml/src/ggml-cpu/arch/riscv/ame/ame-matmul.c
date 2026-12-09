@@ -42,9 +42,6 @@ struct ame_profile_counters {
 
 static struct ame_profile_counters g_ame_profile;
 ggml_ame_sync_state ggml_ame_sync_state_global = {0};
-static uint64_t g_ame_sparse_op_sequence;
-static uint64_t g_ame_ckpt_roi_start_cycle;
-static int g_ame_ckpt_roi_active;
 
 static inline uint64_t ame_read_cycle(void) {
 #if defined(__riscv)
@@ -57,330 +54,6 @@ static inline uint64_t ame_read_cycle(void) {
 }
 
 static int ame_profile_enabled(void);
-
-static int ame_env_enabled(const char * name) {
-    const char * value = getenv(name);
-    return value != NULL && value[0] != '\0' && strcmp(value, "0") != 0 &&
-        strcmp(value, "false") != 0 && strcmp(value, "off") != 0 && strcmp(value, "no") != 0;
-}
-
-static int64_t ame_env_i64(const char * name, int64_t fallback) {
-    const char * value = getenv(name);
-    if (value == NULL || value[0] == '\0') {
-        return fallback;
-    }
-
-    char * end = NULL;
-    const long long parsed = strtoll(value, &end, 0);
-    return end != value ? (int64_t) parsed : fallback;
-}
-
-static inline void ame_nemu_signal(int a) {
-#if defined(__riscv)
-    asm volatile ("mv a0, %0\n\t"
-                  ".insn r 0x6B, 0, 0, x0, x0, x0\n\t"
-                  :
-                  : "r"(a)
-                  : "a0");
-#else
-    GGML_UNUSED(a);
-#endif
-}
-
-static int ame_whole_k_bf16_enabled(void) {
-    static int cached = -1;
-    if (cached == -1) {
-        cached = ame_env_enabled("GGML_AME_WHOLE_K_BF16") ? 1 : 0;
-    }
-    return cached;
-}
-
-static int ame_bf16_register_pairs(void) {
-    static int cached = -1;
-    if (cached == -1) {
-        cached = ame_env_i64("GGML_AME_BF16_REG_PAIRS", 2) >= 2 ? 2 : 1;
-    }
-    return cached;
-}
-
-static int ame_panel_log_enabled(void) {
-    static int cached = -1;
-    if (cached == -1) {
-        cached = ame_env_enabled("GGML_AME_PANEL_LOG") ? 1 : 0;
-    }
-    return cached;
-}
-
-static int ame_panel_progress_log_enabled(void) {
-    static int cached = -1;
-    if (cached == -1) {
-        cached = ame_env_enabled("GGML_AME_PANEL_PROGRESS_LOG") ? 1 : 0;
-    }
-    return cached;
-}
-
-static int64_t ame_sparse_progress_interval(void) {
-    static int64_t cached = -1;
-    if (cached == -1) {
-        cached = ame_env_i64("GGML_AME_SPARSE_PROGRESS_INTERVAL", 0);
-        if (cached < 0) {
-            cached = 0;
-        }
-    }
-    return cached;
-}
-
-static uint64_t ame_sparse_progress_tile_begin(void) {
-    const int64_t value = ame_env_i64("GGML_AME_SPARSE_PROGRESS_TILE_BEGIN", 0);
-    return value > 0 ? (uint64_t) value : 0;
-}
-
-static uint64_t ame_sparse_progress_tile_end(uint64_t total) {
-    const int64_t value = ame_env_i64("GGML_AME_SPARSE_PROGRESS_TILE_END", -1);
-    if (value < 0 || (uint64_t) value >= total) {
-        return total > 0 ? total - 1 : 0;
-    }
-    return (uint64_t) value;
-}
-
-static int ame_sparse_progress_shape_matches(int64_t M, int64_t N, int64_t K) {
-    const int64_t target_m = ame_env_i64("GGML_AME_SPARSE_PROGRESS_M", 0);
-    const int64_t target_n = ame_env_i64("GGML_AME_SPARSE_PROGRESS_N", 0);
-    const int64_t target_k = ame_env_i64("GGML_AME_SPARSE_PROGRESS_K", 0);
-
-    return (target_m <= 0 || M == target_m) &&
-        (target_n <= 0 || N == target_n) &&
-        (target_k <= 0 || K == target_k);
-}
-
-static int ame_sparse_progress_should_log(uint64_t tile, uint64_t total, int64_t interval) {
-    if (interval <= 0 || total == 0) {
-        return 0;
-    }
-
-    const uint64_t begin = ame_sparse_progress_tile_begin();
-    const uint64_t end = ame_sparse_progress_tile_end(total);
-    if (begin > end || tile < begin || tile > end) {
-        return 0;
-    }
-
-    return tile == begin || tile == end || tile % (uint64_t) interval == 0;
-}
-
-static void ame_sparse_progress_log(
-    uint64_t op,
-    const char * phase,
-    uint64_t tile,
-    uint64_t total,
-    int64_t M,
-    int64_t N,
-    int64_t K,
-    int64_t i0,
-    int64_t j0,
-    int64_t kb
-) {
-    fprintf(stderr,
-            "[AME_SPARSE] op=%llu phase=%s tile=%llu/%llu target=%lu "
-            "M=%lld N=%lld K=%lld i0=%lld j0=%lld kb=%lld\n",
-            (unsigned long long) op,
-            phase,
-            (unsigned long long) tile,
-            (unsigned long long) total,
-            ggml_ame_sync_state_global.sync0_release_target,
-            (long long) M,
-            (long long) N,
-            (long long) K,
-            (long long) i0,
-            (long long) j0,
-            (long long) kb);
-    fflush(stderr);
-}
-
-static int ame_ckpt_on_shape_enabled(void) {
-    static int cached = -1;
-    if (cached == -1) {
-        cached = ame_env_enabled("GGML_AME_CKPT_ON_SHAPE") ? 1 : 0;
-    }
-    return cached;
-}
-
-static int ame_ckpt_shape_matches(int64_t M, int64_t N, int64_t K) {
-    if (!ame_ckpt_on_shape_enabled()) {
-        return 0;
-    }
-
-    const int64_t target_m = ame_env_i64("GGML_AME_CKPT_M", 2048);
-    const int64_t target_n = ame_env_i64("GGML_AME_CKPT_N", 128);
-    const int64_t target_k = ame_env_i64("GGML_AME_CKPT_K", 8192);
-    return M == target_m && N == target_n && K == target_k;
-}
-
-static int ame_ckpt_tile_enabled(void) {
-    static int cached = -1;
-    if (cached == -1) {
-        cached = ame_env_enabled("GGML_AME_CKPT_TILE") ? 1 : 0;
-    }
-    return cached;
-}
-
-static uint64_t ame_ckpt_tile_ordinal(void) {
-    const int64_t value = ame_env_i64("GGML_AME_CKPT_TILE_ORDINAL", 0);
-    return value > 0 ? (uint64_t) value : 0;
-}
-
-static int ame_ckpt_rebase_every_tile_enabled(void) {
-    static int enabled = -1;
-
-    if (enabled == -1) {
-        enabled = ame_env_enabled("GGML_AME_CKPT_REBASE_EVERY_TILE") ? 1 : 0;
-    }
-    return enabled;
-}
-
-static void ame_ckpt_rebase_after_tile(void) {
-    if (!ame_ckpt_rebase_every_tile_enabled()) {
-        return;
-    }
-
-    // gemm() returns only after mrelease/macquire/mfence, so no AME work is
-    // outstanding when the checkpoint-only token epoch is rebased.
-    ggml_ame_sync_begin_op();
-}
-
-static void ame_ckpt_notify_start(int64_t M, int64_t N, int64_t K, int64_t j0) {
-    static int emitted = 0;
-    static int64_t occurrence = 0;
-    if (ame_ckpt_tile_enabled() || emitted || !ame_ckpt_shape_matches(M, N, K)) {
-        return;
-    }
-
-    const int64_t target_occurrence = ame_env_i64("GGML_AME_CKPT_START_OCCURRENCE", 1);
-    ++occurrence;
-    if (occurrence != (target_occurrence > 0 ? target_occurrence : 1)) {
-        return;
-    }
-
-    emitted = 1;
-    fprintf(stderr,
-            "[AME_CKPT] start ROI before AME accumulation: M=%lld N=%lld K=%lld j0=%lld occurrence=%lld\n",
-            (long long) M, (long long) N, (long long) K, (long long) j0,
-            (long long) occurrence);
-    fflush(stderr);
-    ame_nemu_signal(0x100);
-    ame_nemu_signal(0x101);
-    // The single-slice flow snapshots 100 retired instructions after 0x101.
-    // Keep the cycle sample beyond that point so checkpoint restore executes
-    // it in the RTL cycle domain. These handshake instructions precede the ROI.
-    for (int i = 0; i < 256; ++i) {
-#if defined(__riscv)
-        asm volatile("nop");
-#endif
-    }
-    g_ame_ckpt_roi_start_cycle = ame_read_cycle();
-    g_ame_ckpt_roi_active = 1;
-}
-
-static void ame_ckpt_notify_stop(int64_t M, int64_t N, int64_t K) {
-    static int emitted = 0;
-    static int64_t occurrence = 0;
-    if (ame_ckpt_tile_enabled() || emitted || !ame_ckpt_shape_matches(M, N, K)) {
-        return;
-    }
-
-    const int64_t target_occurrence = ame_env_i64("GGML_AME_CKPT_STOP_OCCURRENCE", 1);
-    ++occurrence;
-    if (occurrence != (target_occurrence > 0 ? target_occurrence : 1)) {
-        return;
-    }
-
-    const uint64_t stop_cycle = ame_read_cycle();
-    const uint64_t roi_cycles = g_ame_ckpt_roi_active ?
-        stop_cycle - g_ame_ckpt_roi_start_cycle : 0;
-    emitted = 1;
-    fprintf(stderr,
-            "[AME_CKPT] stop ROI after AME accumulation: M=%lld N=%lld K=%lld "
-            "occurrence=%lld roi_cycles=%llu\n",
-            (long long) M, (long long) N, (long long) K, (long long) occurrence,
-            (unsigned long long) roi_cycles);
-    fflush(stderr);
-    ame_nemu_signal(0x102);
-}
-
-static uint64_t ame_ckpt_notify_tile_start(
-    int64_t M,
-    int64_t N,
-    int64_t K,
-    uint64_t tile,
-    int64_t i0,
-    int64_t j0,
-    int64_t kb
-) {
-    static uint64_t occurrence = 0;
-    if (!ame_ckpt_tile_enabled() || !ame_ckpt_shape_matches(M, N, K) ||
-            tile != ame_ckpt_tile_ordinal()) {
-        return 0;
-    }
-
-    const int64_t target_occurrence = ame_env_i64("GGML_AME_CKPT_START_OCCURRENCE", 1);
-    const uint64_t current_occurrence = __atomic_add_fetch(&occurrence, 1, __ATOMIC_RELAXED);
-    if (current_occurrence != (uint64_t) (target_occurrence > 0 ? target_occurrence : 1)) {
-        return 0;
-    }
-
-#if defined(__riscv)
-    // Scalar tile-buffer stores are not part of the architectural checkpoint.
-    asm volatile("fence rw, rw" ::: "memory");
-#endif
-    fprintf(stderr,
-            "[AME_CKPT] start tile ROI before AME sequence: M=%lld N=%lld K=%lld "
-            "tile=%llu i0=%lld j0=%lld kb=%lld occurrence=%lld\n",
-            (long long) M, (long long) N, (long long) K,
-            (unsigned long long) tile, (long long) i0, (long long) j0, (long long) kb,
-            (long long) current_occurrence);
-    fflush(stderr);
-    ame_nemu_signal(0x100);
-    ame_nemu_signal(0x101);
-    return current_occurrence;
-}
-
-static void ame_ckpt_notify_tile_stop(
-    uint64_t occurrence,
-    int64_t M,
-    int64_t N,
-    int64_t K,
-    uint64_t tile,
-    int64_t i0,
-    int64_t j0,
-    int64_t kb
-) {
-    if (occurrence == 0) {
-        return;
-    }
-    fprintf(stderr,
-            "[AME_CKPT] stop tile ROI after AME sequence: M=%lld N=%lld K=%lld "
-            "tile=%llu i0=%lld j0=%lld kb=%lld occurrence=%lld\n",
-            (long long) M, (long long) N, (long long) K,
-            (unsigned long long) tile, (long long) i0, (long long) j0, (long long) kb,
-            (long long) occurrence);
-    fflush(stderr);
-    ame_nemu_signal(0x102);
-}
-
-#define AME_PANEL_LOG(...) do {                         \
-    if (ame_panel_log_enabled()) {                      \
-        fprintf(stderr, "[AME_PANEL] " __VA_ARGS__);    \
-        fprintf(stderr, "\n");                         \
-        fflush(stderr);                                 \
-    }                                                   \
-} while (0)
-
-#define AME_PANEL_PROGRESS_LOG(...) do {                         \
-    if (ame_panel_progress_log_enabled()) {                      \
-        fprintf(stderr, "[AME_PANEL_PROGRESS] " __VA_ARGS__);    \
-        fprintf(stderr, "\n");                                  \
-        fflush(stderr);                                         \
-    }                                                           \
-} while (0)
 
 static void ame_profile_dump(void) {
     if (!ame_profile_enabled()) {
@@ -460,16 +133,16 @@ void ggml_ame_profile_dump_now(void) {
 }
 
 static int ame_profile_enabled(void) {
-    static int cached = -1;
+#if GGML_XSAI_DIAGNOSTICS
     static int registered = 0;
-    if (cached == -1) {
-        cached = ame_env_enabled("GGML_AME_PROFILE") ? 1 : 0;
-    }
-    if (cached && !registered) {
+    if (!registered) {
         atexit(ame_profile_dump);
         registered = 1;
     }
-    return cached;
+    return 1;
+#else
+    return 0;
+#endif
 }
 
 static void ame_profile_accumulate(const struct ame_profile_counters * local) {
@@ -697,7 +370,7 @@ void ggml_ame_mul_mat_bf16(
     const size_t acc_tile_size = AME_TILE_M * AME_TILE_N * sizeof(float);
 
     const size_t k_tiles = (size_t) (K_AME / AME_TILE_K_BF16);
-    int use_whole_k = ame_whole_k_bf16_enabled() && K_AME == K && k_tiles > 0;
+    int use_whole_k = K_AME == K && k_tiles > 0;
     if (use_whole_k &&
         (k_tiles > INT_MAX || k_tiles > SIZE_MAX / tile_a_size || k_tiles > SIZE_MAX / tile_b_size)) {
         use_whole_k = 0;
@@ -776,7 +449,7 @@ void ggml_ame_mul_mat_bf16(
                 ggml_ame_gemm_tile_bf16_fp32_bT_kloop(
                     tile_a, (ptrdiff_t) tile_a_size,
                     tile_b, (ptrdiff_t) tile_b_size,
-                    (int) k_tiles, ame_bf16_register_pairs(), tile_c);
+                    (int) k_tiles, 2, tile_c);
 
                 for (int i = 0; i < AME_TILE_M; ++i) {
                     for (int j = 0; j < AME_TILE_N; ++j) {

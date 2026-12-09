@@ -25,12 +25,6 @@
 #include <vector>
 
 // AME_DEBUG/AME_LOG now defined in ame.h
-static bool ame_backend_env_enabled(const char * name) {
-    const char * value = getenv(name);
-    return value != nullptr && value[0] != '\0' && strcmp(value, "0") != 0 &&
-        strcmp(value, "false") != 0 && strcmp(value, "off") != 0 && strcmp(value, "no") != 0;
-}
-
 static inline uint64_t ame_backend_read_cycle() {
 #if defined(__riscv)
     uint64_t cycles;
@@ -41,20 +35,9 @@ static inline uint64_t ame_backend_read_cycle() {
 #endif
 }
 
-static int64_t ame_backend_env_i64(const char * name, int64_t fallback) {
-    const char * value = getenv(name);
-    if (value == nullptr || value[0] == '\0') {
-        return fallback;
-    }
-
-    char * end = nullptr;
-    const long long parsed = strtoll(value, &end, 0);
-    return end != value ? (int64_t) parsed : fallback;
-}
-
 static bool ame_backend_can_use_f16_via_bf16(const ggml_tensor * op) {
-    if (!ame_backend_env_enabled("GGML_AME_F16_BF16") || getenv("GGML_AME_SCALAR") != nullptr ||
-        op == nullptr || op->op != GGML_OP_MUL_MAT || op->src[0] == nullptr || op->src[1] == nullptr) {
+    if (op == nullptr || op->op != GGML_OP_MUL_MAT ||
+        op->src[0] == nullptr || op->src[1] == nullptr) {
         return false;
     }
 
@@ -63,8 +46,8 @@ static bool ame_backend_can_use_f16_via_bf16(const ggml_tensor * op) {
     if (src0->type != GGML_TYPE_F16 || src1->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
         return false;
     }
-    if (ame_backend_env_enabled("GGML_AME_F16_BF16_REQUIRE_AME_BUFFER") &&
-        (src0->buffer == nullptr || src0->buffer->buft != ggml_backend_cpu_riscv_ame_buffer_type())) {
+    if (src0->buffer == nullptr ||
+        src0->buffer->buft != ggml_backend_cpu_riscv_ame_buffer_type()) {
         return false;
     }
     if (src0->ne[0] != src1->ne[0] || src0->ne[2] <= 0 || src0->ne[3] <= 0 ||
@@ -83,40 +66,6 @@ static bool ame_backend_can_use_f16_via_bf16(const ggml_tensor * op) {
     return ggml_ame_can_use_bf16(src0->ne[1], src1->ne[1], src0->ne[0]);
 }
 
-
-static void reference_mul_mat_bf16_f32(
-    const void * src0_data,
-    ggml_type src1_type,
-    const void * src1_data,
-    float * dst_data,
-    int64_t M, int64_t N, int64_t K,
-    size_t src1_stride_bytes
-) {
-    const ggml_bf16_t * a = (const ggml_bf16_t *) src0_data;
-    std::vector<ggml_bf16_t> src1_bf16;
-
-    if (src1_type == GGML_TYPE_F32) {
-        src1_bf16.resize((size_t) N * (size_t) K);
-        for (int64_t n = 0; n < N; ++n) {
-            const float * src1_col = (const float *) ((const char *) src1_data + n * src1_stride_bytes);
-            ggml_cpu_fp32_to_bf16(src1_col, src1_bf16.data() + n * K, K);
-        }
-    }
-
-    for (int64_t n = 0; n < N; ++n) {
-        const ggml_bf16_t * b_col = src1_type == GGML_TYPE_BF16
-            ? (const ggml_bf16_t *) ((const char *) src1_data + n * src1_stride_bytes)
-            : src1_bf16.data() + n * K;
-        for (int64_t m = 0; m < M; ++m) {
-            float sum = 0.0f;
-            for (int64_t k = 0; k < K; ++k) {
-                sum += GGML_BF16_TO_FP32(a[m * K + k]) * GGML_BF16_TO_FP32(b_col[k]);
-            }
-            dst_data[n * M + m] = sum;
-        }
-    }
-}
-
 // Check if AME can accelerate this operation
 static bool qtype_has_ame_kernels(ggml_type type) {
     return type == GGML_TYPE_Q8_0 || type == GGML_TYPE_BF16;
@@ -125,21 +74,6 @@ static bool qtype_has_ame_kernels(ggml_type type) {
 static size_t ame_align_up(size_t value, size_t alignment) {
     return (value + alignment - 1) / alignment * alignment;
 }
-
-static bool ame_parse_env_bool(const char * name) {
-    const char * value = getenv(name);
-    if (value == NULL) {
-        return false;
-    }
-    if (value[0] == '\0') {
-        return false;
-    }
-    if (strcmp(value, "0") == 0 || strcmp(value, "false") == 0 || strcmp(value, "off") == 0 || strcmp(value, "no") == 0) {
-        return false;
-    }
-    return true;
-}
-
 
 struct ame_buffer_context {
     void * base = nullptr;
@@ -208,8 +142,13 @@ static void ggml_backend_ame_mul_mat_f16_via_bf16(ggml_compute_params * params, 
     float * f32_scratch = reinterpret_cast<float *>(
         static_cast<char *>(conversion_workspace) + f32_scratch_offset);
 
-    const bool profile = ame_backend_env_enabled("GGML_AME_BF16_PROFILE");
-    const bool progress = ame_backend_env_enabled("GGML_AME_BF16_PROGRESS");
+#if GGML_XSAI_DIAGNOSTICS
+    constexpr bool profile = true;
+    constexpr bool progress = true;
+#else
+    constexpr bool profile = false;
+    constexpr bool progress = false;
+#endif
     const uint64_t total_start = profile ? ame_backend_read_cycle() : 0;
     uint64_t convert_a_cycles = 0;
     uint64_t kernel_cycles = 0;
@@ -301,8 +240,8 @@ static void ggml_backend_ame_mul_mat_f16_via_bf16(ggml_compute_params * params, 
             (long long) K,
             (long long) batches,
             (long long) converted_a_slices,
-            ame_backend_env_enabled("GGML_AME_WHOLE_K_BF16") ? 1 : 0,
-            (long long) (ame_backend_env_i64("GGML_AME_BF16_REG_PAIRS", 2) >= 2 ? 2 : 1),
+            1,
+            (long long) 2,
             (unsigned long long) convert_a_cycles,
             (unsigned long long) kernel_cycles,
             (unsigned long long) (ame_backend_read_cycle() - total_start));
@@ -405,8 +344,6 @@ public:
             return false;
         }
 
-        static bool scalar_mode = (getenv("GGML_AME_SCALAR") != nullptr);
-
 #if defined(GGML_USE_XSAI_BLAS)
         if (op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_Q8_0) {
             /* Q8 key, plan cache, and before-write fallback live in the xsai backend. */
@@ -414,31 +351,6 @@ public:
                 params, op, ame_tensor_content_generation(op->src[0]));
         }
 #endif
-
-        if (scalar_mode) {
-            if (params->ith != 0) {
-                return true;
-            }
-            const ggml_tensor * src0 = op->src[0];
-            const ggml_tensor * src1 = op->src[1];
-            const int64_t M = src0->ne[1];
-            const int64_t N = src1->ne[1];
-            const int64_t K = src0->ne[0];
-
-            if (src0->type == GGML_TYPE_BF16 &&
-                (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16)) {
-                reference_mul_mat_bf16_f32(
-                    src0->data,
-                    src1->type,
-                    src1->data,
-                    (float *) op->data,
-                    M, N, K,
-                    src1->nb[1]
-                );
-                return true;
-            }
-            return false;
-        }
 
         const ggml_tensor * src0 = op->src[0];
         const ggml_tensor * src1 = op->src[1];

@@ -1,26 +1,17 @@
 #include "ame.h"
 #include <stddef.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
 
-static int ame_tile_progress_enabled(void) {
-    static int cached = -1;
-    if (cached == -1) {
-        const char * value = getenv("GGML_AME_TILE_PROGRESS_LOG");
-        cached = value != NULL && value[0] != '\0' && strcmp(value, "0") != 0 &&
-            strcmp(value, "false") != 0 && strcmp(value, "off") != 0 && strcmp(value, "no") != 0;
-    }
-    return cached;
-}
-
+#if GGML_XSAI_DIAGNOSTICS
 #define AME_TILE_PROGRESS_LOG(...) do {                         \
-    if (ame_tile_progress_enabled()) {                          \
-        fprintf(stderr, "[AME_TILE_PROGRESS] " __VA_ARGS__);    \
-        fprintf(stderr, "\n");                                  \
-        fflush(stderr);                                         \
-    }                                                           \
+    fprintf(stderr, "[AME_TILE_PROGRESS] " __VA_ARGS__);        \
+    fprintf(stderr, "\n");                                      \
+    fflush(stderr);                                             \
 } while (0)
+#else
+#define AME_TILE_PROGRESS_LOG(...) do { } while (0)
+#endif
 
 // Make scalar stores to tile buffers visible before AME matrix loads read them.
 #define AME_MLOAD_FENCE_BEFORE_LOAD(TAG) do {                    \

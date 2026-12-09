@@ -17,7 +17,6 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -66,23 +65,6 @@ static inline uint64_t read_cycle() {
 #else
     return 0;
 #endif
-}
-
-static bool env_disabled(const char * name) {
-    const char * value = getenv(name);
-    return value != nullptr &&
-        (strcmp(value, "0") == 0 || strcmp(value, "false") == 0 ||
-         strcmp(value, "off") == 0 || strcmp(value, "no") == 0);
-}
-
-static bool env_enabled(const char * name) {
-    const char * value = getenv(name);
-    return value != nullptr && value[0] != '\0' && !env_disabled(name);
-}
-
-static bool implementation_enabled() {
-    static const bool enabled = !env_disabled("GGML_AME_FLASH_ATTN");
-    return enabled;
 }
 
 static bool shape_supported(const ggml_tensor * dst) {
@@ -389,7 +371,7 @@ extern "C" size_t ggml_ame_flash_attn_ext_work_size(const ggml_tensor * dst) {
 extern "C" int ggml_ame_flash_attn_ext_compute(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
-    if (!implementation_enabled() || params->nth != 1 || params->ith != 0 || !shape_supported(dst) ||
+    if (params->nth != 1 || params->ith != 0 || !shape_supported(dst) ||
         !ggml_ame_can_use_bf16(FA_M, FA_N, FA_K)) {
         return 0;
     }
@@ -426,7 +408,11 @@ extern "C" int ggml_ame_flash_attn_ext_compute(
     const int64_t rv2 = q->ne[2] / v->ne[2];
     const int64_t rv3 = q->ne[3] / v->ne[3];
     const int dk_tiles = (int) dk / FA_K;
-    const bool profile_enabled = env_enabled("GGML_AME_FLASH_ATTN_PROFILE");
+#if GGML_XSAI_DIAGNOSTICS
+    constexpr bool profile_enabled = true;
+#else
+    constexpr bool profile_enabled = false;
+#endif
     const uint64_t total_start = profile_enabled ? read_cycle() : 0;
     ame_fa_profile profile = {};
 

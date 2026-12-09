@@ -10,26 +10,14 @@
 
 #include "ggml.h"
 
-// AME debug logging can be forced at build time with AME_DEBUG=1 or enabled at
-// runtime with GGML_AME_LOG=1 so logs are visible in QEMU serial output.
-#ifndef AME_DEBUG
-#define AME_DEBUG 0
+// XSAI/AME diagnostics are a build-time-only feature. Production builds do
+// not inspect process environment variables.
+#ifndef GGML_XSAI_DIAGNOSTICS
+#define GGML_XSAI_DIAGNOSTICS 0
 #endif
 
 static inline int ame_log_enabled(void) {
-#if AME_DEBUG
-    return 1;
-#else
-    static int cached = -1;
-    if (cached == -1) {
-        const char * value = getenv("GGML_AME_LOG");
-        cached = 0;
-        if (value != NULL && value[0] != '\0' && strcmp(value, "0") != 0 && strcmp(value, "false") != 0 && strcmp(value, "off") != 0 && strcmp(value, "no") != 0) {
-            cached = 1;
-        }
-    }
-    return cached;
-#endif
+    return GGML_XSAI_DIAGNOSTICS;
 }
 
 #define AME_LOG(fmt, ...)                             \

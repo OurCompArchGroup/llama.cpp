@@ -83,6 +83,10 @@
 #define UNUSED GGML_UNUSED
 #define SWAP(x, y, T) do { T SWAP = x; (x) = y; (y) = SWAP; } while (0)
 
+#ifndef GGML_XSAI_DIAGNOSTICS
+#define GGML_XSAI_DIAGNOSTICS 0
+#endif
+
 // precomputed f32 table for f16 (256 KB) (simd-mappings.h)
 float ggml_table_f32_f16[1 << 16];
 
@@ -184,13 +188,8 @@ static inline uint64_t ggml_xsai_profile_read_cycle(void) {
 #endif
 }
 
-static bool ggml_xsai_profile_env_on(const char * name) {
-    const char * value = getenv(name);
-    return value != NULL && value[0] != '\0' &&
-        strcmp(value, "0") != 0 &&
-        strcmp(value, "false") != 0 &&
-        strcmp(value, "off") != 0 &&
-        strcmp(value, "no") != 0;
+static bool ggml_xsai_profile_enabled_at_build_time(void) {
+    return GGML_XSAI_DIAGNOSTICS != 0;
 }
 
 static void ggml_xsai_profile_normalize_name(const char * name, char * out, size_t out_size) {
@@ -525,7 +524,7 @@ static int ggml_xsai_op_profile_detail_enabled(void) {
     static int cached = -1;
     static int registered = 0;
     if (cached == -1) {
-        cached = ggml_xsai_profile_env_on("GGML_XSAI_OP_PROFILE_DETAIL") ? 1 : 0;
+        cached = ggml_xsai_profile_enabled_at_build_time() ? 1 : 0;
     }
     if (cached && !registered) {
         atexit(ggml_xsai_op_profile_detail_dump);
@@ -648,7 +647,7 @@ static int ggml_xsai_op_profile_enabled(void) {
     static int cached = -1;
     static int registered = 0;
     if (cached == -1) {
-        cached = ggml_xsai_profile_env_on("GGML_XSAI_OP_PROFILE") ? 1 : 0;
+        cached = ggml_xsai_profile_enabled_at_build_time() ? 1 : 0;
     }
     if (cached && !registered) {
         atexit(ggml_xsai_op_profile_dump);
@@ -660,7 +659,7 @@ static int ggml_xsai_op_profile_enabled(void) {
 static int ggml_xsai_op_progress_enabled(void) {
     static int cached = -1;
     if (cached == -1) {
-        cached = ggml_xsai_profile_env_on("GGML_XSAI_OP_PROGRESS_LOG") ? 1 : 0;
+        cached = ggml_xsai_profile_enabled_at_build_time() ? 1 : 0;
     }
     return cached;
 }

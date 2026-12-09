@@ -8,6 +8,7 @@
 #include "vec.h"
 
 #if defined(GGML_USE_RV_AME)
+#include "arch/riscv/ame/ame.h"
 #include "arch/riscv/ame/ame-flash-attn.h"
 #endif
 
@@ -8569,15 +8570,12 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 #if defined(GGML_USE_RV_AME)
     std::vector<uint8_t> ame_validation_output;
     if (ggml_ame_flash_attn_ext_compute(params, dst)) {
-        const char * validate = getenv("GGML_AME_FLASH_ATTN_VALIDATE");
-        const bool validate_enabled = validate != nullptr && validate[0] != '\0' &&
-            strcmp(validate, "0") != 0 && strcmp(validate, "false") != 0 &&
-            strcmp(validate, "off") != 0 && strcmp(validate, "no") != 0;
-        if (!validate_enabled) {
+#if !GGML_XSAI_DIAGNOSTICS
             return;
-        }
+#else
         ame_validation_output.resize(ggml_nbytes(dst));
         memcpy(ame_validation_output.data(), dst->data, ame_validation_output.size());
+#endif
     }
 #endif
 
