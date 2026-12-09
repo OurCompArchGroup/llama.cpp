@@ -90,6 +90,8 @@
 // precomputed f32 table for f16 (256 KB) (simd-mappings.h)
 float ggml_table_f32_f16[1 << 16];
 
+#if GGML_XSAI_DIAGNOSTICS
+
 struct ggml_xsai_op_profile_bucket {
     uint64_t calls;
     uint64_t cycles;
@@ -700,6 +702,8 @@ static void ggml_xsai_op_progress_log(const char * phase, int node_n, const stru
     }
     fflush(stderr);
 }
+
+#endif
 
 #if defined(__ARM_ARCH)
 struct ggml_arm_arch_features_type {
@@ -3578,6 +3582,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
 
     GGML_PRINT_DEBUG("thread #%d compute-start cplan %p last-graph %d \n", state->ith, cplan, state->last_graph);
 
+#if GGML_XSAI_DIAGNOSTICS
     const int xsai_profile = state->ith == 0 ? ggml_xsai_op_profile_enabled() : 0;
     const int xsai_detail = state->ith == 0 ? ggml_xsai_op_profile_detail_enabled() : 0;
     const int xsai_progress = state->ith == 0 ? ggml_xsai_op_progress_enabled() : 0;
@@ -3589,6 +3594,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
     if (xsai_detail) {
         xsai_detail_graph = ++g_ggml_xsai_op_profile_detail.graphs;
     }
+#endif
 
     for (int node_n = 0; node_n < cgraph->n_nodes && atomic_load_explicit(&tp->abort, memory_order_relaxed) != node_n; node_n++) {
         struct ggml_tensor * node = cgraph->nodes[node_n];
@@ -3602,11 +3608,14 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
             continue;
         }
 
+#if GGML_XSAI_DIAGNOSTICS
         if (xsai_progress) {
             ggml_xsai_op_progress_log("begin", node_n, node);
         }
         const uint64_t xsai_profile_t0 = xsai_timing ? ggml_xsai_profile_read_cycle() : 0;
+#endif
         ggml_compute_forward(&params, node);
+#if GGML_XSAI_DIAGNOSTICS
         const uint64_t xsai_profile_cycles = xsai_timing ? ggml_xsai_profile_read_cycle() - xsai_profile_t0 : 0;
         if (xsai_progress) {
             ggml_xsai_op_progress_log("end", node_n, node);
@@ -3617,6 +3626,7 @@ static thread_ret_t ggml_graph_compute_thread(void * data) {
         if (xsai_detail) {
             ggml_xsai_op_profile_detail_record(xsai_detail_graph, node_n, node, xsai_profile_cycles);
         }
+#endif
 
         if (state->ith == 0 && cplan->abort_callback &&
                 cplan->abort_callback(cplan->abort_callback_data)) {
