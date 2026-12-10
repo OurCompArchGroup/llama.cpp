@@ -27,14 +27,14 @@ enum {
  * ADD -> RMS_NORM pattern check. This does not run fused math, does not
  * select a kernel, and does not rewrite the ggml graph. Availability is probed
  * with xsai_op_plan_create() for XSAI_OP_FUSED_ADD_RMS_NORM on the same call
- * metadata. On ACCEPT the caller-owned DLTensor slots and xsai call describe
+ * metadata. On ACCEPT the caller-owned xsai_tensor_view_t slots and xsai call describe
  * a fused op. A miss leaves those outputs untouched so the two original ops
  * stay in place.
  */
 xsai_add_rms_fusion_decision_t xsai_match_add_rms_norm(
     const struct ggml_cgraph * graph,
     const struct ggml_tensor * rms_norm,
-    DLTensor inputs[3],
-    DLTensor * output,
+    xsai_tensor_view_t inputs[3],
+    xsai_tensor_view_t * output,
     xsai_fused_add_rms_norm_params_t * params,
     xsai_op_call_t * call);

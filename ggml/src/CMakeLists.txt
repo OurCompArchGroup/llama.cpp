@@ -474,8 +474,10 @@ if (GGML_XSAI_BACKEND AND GGML_XSAI_BACKEND_TESTS AND NOT GGML_SYSTEM_ARCH STREQ
             "${CMAKE_CURRENT_SOURCE_DIR}/ggml-cpu"
             "${CMAKE_CURRENT_SOURCE_DIR}/../include"
             "${XSAI_BLAS_HOME}/include"
-            "${XSAI_BLAS_HOME}/3rdparty/dlpack/include")
-        target_compile_definitions(${name} PRIVATE GGML_USE_XSAI_BLAS)
+            "${XSAI_BLAS_HOME}/src")
+        target_compile_definitions(${name} PRIVATE
+            GGML_USE_XSAI_BLAS
+            XSAI_BLAS_TEST_API=1)
         target_compile_options(${name} PRIVATE -ffunction-sections -fdata-sections)
         target_link_options(${name} PRIVATE -Wl,--gc-sections)
         target_link_libraries(${name} PRIVATE "${XSAI_BLAS_LIBRARY}")

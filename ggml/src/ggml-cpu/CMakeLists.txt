@@ -491,8 +491,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
             endif()
             target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_XSAI_BLAS)
             target_include_directories(${GGML_CPU_NAME} PRIVATE
-                "${XSAI_BLAS_HOME}/include"
-                "${XSAI_BLAS_HOME}/3rdparty/dlpack/include")
+                "${XSAI_BLAS_HOME}/include")
             target_link_libraries(${GGML_CPU_NAME} PRIVATE "${XSAI_BLAS_LIBRARY}")
             target_sources(${GGML_CPU_NAME} PRIVATE
                 ggml-cpu/arch/riscv/xsai/xsai-plan.cpp
@@ -623,8 +622,7 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         endif()
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_XSAI_BLAS)
         target_include_directories(${GGML_CPU_NAME} PRIVATE
-            "${XSAI_BLAS_HOME}/include"
-            "${XSAI_BLAS_HOME}/3rdparty/dlpack/include")
+            "${XSAI_BLAS_HOME}/include")
         target_link_libraries(${GGML_CPU_NAME} PRIVATE "${XSAI_BLAS_LIBRARY}")
         target_sources(${GGML_CPU_NAME} PRIVATE
             ggml-cpu/arch/riscv/xsai/xsai-plan.cpp

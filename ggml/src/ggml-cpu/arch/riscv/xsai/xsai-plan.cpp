@@ -147,30 +147,30 @@ void xsai_q8_call_init(const xsai_q8_key * key, const xsai_q8_bind * bind,
     parts->c_shape[1] = key->n;
 
     parts->inputs[0].data = bind ? const_cast<void *>(bind->activation) : nullptr;
-    parts->inputs[0].device = {kDLCPU, 0};
+    parts->inputs[0].device = {XSAI_DEVICE_CPU, 0};
     parts->inputs[0].ndim = vector ? 1 : 2;
-    parts->inputs[0].dtype = {kDLFloat, 32, 1};
+    parts->inputs[0].dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     parts->inputs[0].shape = parts->a_shape;
 
     /* Metadata only: the prepared weight publishes these views at execute. */
     parts->inputs[1].data = nullptr;
-    parts->inputs[1].device = {kDLCPU, 0};
+    parts->inputs[1].device = {XSAI_DEVICE_CPU, 0};
     parts->inputs[1].ndim = 2;
-    parts->inputs[1].dtype = {kDLInt, 8, 1};
+    parts->inputs[1].dtype = {XSAI_DTYPE_CODE_INT, 8, 1};
     parts->inputs[1].shape = parts->b_shape;
     parts->inputs[1].strides = parts->b_strides;
 
     parts->inputs[2].data = nullptr;
-    parts->inputs[2].device = {kDLCPU, 0};
+    parts->inputs[2].device = {XSAI_DEVICE_CPU, 0};
     parts->inputs[2].ndim = 2;
-    parts->inputs[2].dtype = {kDLFloat, 32, 1};
+    parts->inputs[2].dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     parts->inputs[2].shape = parts->scale_shape;
     parts->inputs[2].strides = parts->scale_strides;
 
     parts->output.data = bind ? bind->output : nullptr;
-    parts->output.device = {kDLCPU, 0};
+    parts->output.device = {XSAI_DEVICE_CPU, 0};
     parts->output.ndim = vector ? 1 : 2;
-    parts->output.dtype = {kDLFloat, 32, 1};
+    parts->output.dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     parts->output.shape = parts->c_shape;
 
     parts->params.struct_size = sizeof(parts->params);
@@ -720,18 +720,18 @@ xsai_status_t xsai_weight_refresh_q8(
     int64_t payload_strides[2] = {1, logical_k};
     int64_t scale_shape[2] = {1, rows};
     int64_t scale_strides[2] = {rows, 1};
-    DLTensor payload_tensor{};
+    xsai_tensor_view_t payload_tensor{};
     payload_tensor.data = payload;
-    payload_tensor.device = {kDLCPU, 0};
+    payload_tensor.device = {XSAI_DEVICE_CPU, 0};
     payload_tensor.ndim = 2;
-    payload_tensor.dtype = {kDLInt, 8, 1};
+    payload_tensor.dtype = {XSAI_DTYPE_CODE_INT, 8, 1};
     payload_tensor.shape = payload_shape;
     payload_tensor.strides = payload_strides;
-    DLTensor scale_tensor{};
+    xsai_tensor_view_t scale_tensor{};
     scale_tensor.data = scale;
-    scale_tensor.device = {kDLCPU, 0};
+    scale_tensor.device = {XSAI_DEVICE_CPU, 0};
     scale_tensor.ndim = 2;
-    scale_tensor.dtype = {kDLFloat, 32, 1};
+    scale_tensor.dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     scale_tensor.shape = scale_shape;
     scale_tensor.strides = scale_strides;
     xsai_weight_desc_t desc{};

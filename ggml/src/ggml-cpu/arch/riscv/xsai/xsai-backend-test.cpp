@@ -96,6 +96,11 @@ static void test_backend_config() {
 }
 
 static void test_add_reuses_plan() {
+    xsai_backend_config_t config = {};
+    xsai_backend_config_default(&config);
+    config.enabled_features |= XSAI_BACKEND_FEATURE_OBSERVE;
+    expect(xsai_backend_config_set(&config), "add test enables observation");
+
     ggml_tensor lhs;
     ggml_tensor rhs;
     ggml_tensor dst;

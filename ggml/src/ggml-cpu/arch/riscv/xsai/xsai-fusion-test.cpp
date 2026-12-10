@@ -81,8 +81,8 @@ int main() {
     const enum ggml_op add_op = fx.add.op;
     const enum ggml_op rms_op = fx.rms.op;
 
-    DLTensor inputs[3];
-    DLTensor output;
+    xsai_tensor_view_t inputs[3];
+    xsai_tensor_view_t output;
     xsai_fused_add_rms_norm_params_t params;
     xsai_op_call_t call;
     std::memset(&call, 0, sizeof(call));

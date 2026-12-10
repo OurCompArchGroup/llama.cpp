@@ -37,12 +37,12 @@ struct xsai_q8_bind {
 
 /*
  * One call's tensor metadata. Shape and stride arrays are embedded so the
- * structure owns every pointer a DLTensor borrows for the duration of one
+ * structure owns every pointer a xsai_tensor_view_t borrows for the duration of one
  * library call.
  */
 struct xsai_q8_call {
-    DLTensor inputs[3];
-    DLTensor output;
+    xsai_tensor_view_t inputs[3];
+    xsai_tensor_view_t output;
     int64_t a_shape[2];
     int64_t b_shape[2];
     int64_t b_strides[2];

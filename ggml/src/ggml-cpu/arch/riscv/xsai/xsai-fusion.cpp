@@ -133,12 +133,12 @@ bool alias_safe(const ggml_tensor * output, const ggml_tensor * lhs,
     return true;
 }
 
-void bind_tensor(DLTensor * slot, const ggml_tensor * tensor) {
-    *slot = DLTensor{};
+void bind_tensor(xsai_tensor_view_t * slot, const ggml_tensor * tensor) {
+    *slot = xsai_tensor_view_t{};
     slot->data = tensor->data;
-    slot->device = {kDLCPU, 0};
+    slot->device = {XSAI_DEVICE_CPU, 0};
     slot->ndim = GGML_MAX_DIMS;
-    slot->dtype = {kDLFloat, 32, 1};
+    slot->dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     slot->shape = const_cast<int64_t *>(tensor->ne);
     slot->strides = nullptr;
     slot->byte_offset = 0;
@@ -201,8 +201,8 @@ bool implementation_available(const xsai_op_call_t * call) {
 xsai_add_rms_fusion_decision_t xsai_match_add_rms_norm(
     const ggml_cgraph * graph,
     const ggml_tensor * rms_norm,
-    DLTensor inputs[3],
-    DLTensor * output,
+    xsai_tensor_view_t inputs[3],
+    xsai_tensor_view_t * output,
     xsai_fused_add_rms_norm_params_t * params,
     xsai_op_call_t * call) {
     xsai_add_rms_fusion_facts_t facts = {};
@@ -238,8 +238,8 @@ xsai_add_rms_fusion_decision_t xsai_match_add_rms_norm(
     facts.alias_safe = alias_safe(rms_norm, lhs, rhs, weight) ? 1 : 0;
 
     /* Probe on locals so a rejected match leaves the caller slots untouched. */
-    DLTensor probe_inputs[3];
-    DLTensor probe_output;
+    xsai_tensor_view_t probe_inputs[3];
+    xsai_tensor_view_t probe_output;
     bind_tensor(&probe_inputs[0], lhs);
     bind_tensor(&probe_inputs[1], rhs);
     bind_tensor(&probe_inputs[2], weight);

@@ -220,13 +220,13 @@ bool partial_overlap(const void * lhs, size_t lhs_n, const void * rhs, size_t rh
     return lhs != rhs || lhs_n != rhs_n;
 }
 
-void bind_f32_1d(DLTensor * slot, void * data, int64_t * shape, int64_t n) {
+void bind_f32_1d(xsai_tensor_view_t * slot, void * data, int64_t * shape, int64_t n) {
     *shape = n;
-    *slot = DLTensor{};
+    *slot = xsai_tensor_view_t{};
     slot->data = data;
-    slot->device = {kDLCPU, 0};
+    slot->device = {XSAI_DEVICE_CPU, 0};
     slot->ndim = 1;
-    slot->dtype = {kDLFloat, 32, 1};
+    slot->dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     slot->shape = shape;
 }
 
@@ -234,7 +234,7 @@ void bind_f32_1d(DLTensor * slot, void * data, int64_t * shape, int64_t n) {
  * Axis 0 is the element-contiguous head dimension; the other axes keep the
  * tensor's byte strides scaled to elements, so a permuted q view or a KV
  * cache row slice is passed through without a copy. */
-void bind_fa_4d(DLTensor * slot, int64_t * shape, int64_t * strides,
+void bind_fa_4d(xsai_tensor_view_t * slot, int64_t * shape, int64_t * strides,
                 const ggml_tensor * tensor, size_t element_size, void * data) {
     shape[0] = tensor->ne[3];
     shape[1] = tensor->ne[2];
@@ -244,12 +244,12 @@ void bind_fa_4d(DLTensor * slot, int64_t * shape, int64_t * strides,
     strides[1] = (int64_t) (tensor->nb[2] / element_size);
     strides[2] = (int64_t) (tensor->nb[1] / element_size);
     strides[3] = 1;
-    const DLDataType dtype = element_size == sizeof(float)
-        ? DLDataType{kDLFloat, 32, 1}
-        : DLDataType{kDLFloat, 16, 1};
-    *slot = DLTensor{};
+    const xsai_dtype_t dtype = element_size == sizeof(float)
+        ? xsai_dtype_t{XSAI_DTYPE_CODE_FLOAT, 32, 1}
+        : xsai_dtype_t{XSAI_DTYPE_CODE_FLOAT, 16, 1};
+    *slot = xsai_tensor_view_t{};
     slot->data = data;
-    slot->device = {kDLCPU, 0};
+    slot->device = {XSAI_DEVICE_CPU, 0};
     slot->ndim = 4;
     slot->dtype = dtype;
     slot->shape = shape;
@@ -261,7 +261,7 @@ void bind_fa_4d(DLTensor * slot, int64_t * shape, int64_t * strides,
  * view reads ggml axes {3, 1, 2, 0} instead of {3, 2, 1, 0}. The memory
  * layout stays [B][N][H][D]; the explicit strides make the library write
  * each query row straight into the ggml result. */
-void bind_fa_out_4d(DLTensor * slot, int64_t * shape, int64_t * strides,
+void bind_fa_out_4d(xsai_tensor_view_t * slot, int64_t * shape, int64_t * strides,
                     const ggml_tensor * tensor, size_t element_size, void * data) {
     shape[0] = tensor->ne[3];
     shape[1] = tensor->ne[1];
@@ -271,11 +271,11 @@ void bind_fa_out_4d(DLTensor * slot, int64_t * shape, int64_t * strides,
     strides[1] = (int64_t) (tensor->nb[1] / element_size);
     strides[2] = (int64_t) (tensor->nb[2] / element_size);
     strides[3] = 1;
-    *slot = DLTensor{};
+    *slot = xsai_tensor_view_t{};
     slot->data = data;
-    slot->device = {kDLCPU, 0};
+    slot->device = {XSAI_DEVICE_CPU, 0};
     slot->ndim = 4;
-    slot->dtype = {kDLFloat, 32, 1};
+    slot->dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     slot->shape = shape;
     slot->strides = strides;
 }
@@ -627,8 +627,8 @@ struct BuiltCall {
     uint64_t key = 0; /* template call fingerprint */
     bool ok = false;
     xsai_op_call_t call = {};
-    DLTensor inputs[5] = {};
-    DLTensor output = {};
+    xsai_tensor_view_t inputs[5] = {};
+    xsai_tensor_view_t output = {};
     int64_t shapes[4] = {};
     xsai_softmax_params_t softmax = {};
     xsai_fused_add_rms_norm_params_t fused = {};
@@ -703,9 +703,9 @@ bool build_softmax_call(const ggml_tensor * op, bool with_data, BuiltCall * buil
     built->shapes[1] = cols;
     built->inputs[0] = {};
     built->inputs[0].data = with_data ? op->src[0]->data : nullptr;
-    built->inputs[0].device = {kDLCPU, 0};
+    built->inputs[0].device = {XSAI_DEVICE_CPU, 0};
     built->inputs[0].ndim = 2;
-    built->inputs[0].dtype = {kDLFloat, 32, 1};
+    built->inputs[0].dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     built->inputs[0].shape = built->shapes;
     built->output = built->inputs[0];
     built->output.data = with_data ? op->data : nullptr;
@@ -776,25 +776,25 @@ bool build_bf16_call(const ggml_tensor * op, bool with_data, BuiltCall * built) 
 
     built->inputs[0] = {};
     built->inputs[0].data = with_data ? activation->data : nullptr;
-    built->inputs[0].device = {kDLCPU, 0};
+    built->inputs[0].device = {XSAI_DEVICE_CPU, 0};
     built->inputs[0].ndim = 2;
-    built->inputs[0].dtype = {kDLFloat, 32, 1};
+    built->inputs[0].dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     built->inputs[0].shape = built->bf16_a_shape;
     built->inputs[0].strides = built->bf16_a_strides;
 
     built->inputs[1] = {};
     built->inputs[1].data = with_data ? weight->data : nullptr;
-    built->inputs[1].device = {kDLCPU, 0};
+    built->inputs[1].device = {XSAI_DEVICE_CPU, 0};
     built->inputs[1].ndim = 2;
-    built->inputs[1].dtype = {kDLBfloat, 16, 1};
+    built->inputs[1].dtype = {XSAI_DTYPE_CODE_BFLOAT, 16, 1};
     built->inputs[1].shape = built->bf16_b_shape;
     built->inputs[1].strides = built->bf16_b_strides;
 
     built->output = {};
     built->output.data = with_data ? op->data : nullptr;
-    built->output.device = {kDLCPU, 0};
+    built->output.device = {XSAI_DEVICE_CPU, 0};
     built->output.ndim = 2;
-    built->output.dtype = {kDLFloat, 32, 1};
+    built->output.dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     built->output.shape = built->bf16_c_shape;
     built->output.strides = built->bf16_c_strides;
 
