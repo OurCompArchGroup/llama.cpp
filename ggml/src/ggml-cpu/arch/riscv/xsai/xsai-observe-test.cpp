@@ -17,11 +17,11 @@ static void expect(bool cond, const char * name) {
     }
 }
 
-static xsai_q8_key make_key(xsai_op_type_t op, int64_t m, int64_t n, int64_t k,
+static xsai_q8_key make_key(xsai_operation_kind_t op, int64_t m, int64_t n, int64_t k,
                             uint64_t generation, const void * identity,
-                            const xsai_weight_plan_t * prepared) {
+                            const xsai_prepared_weight_t * prepared) {
     xsai_q8_key key = {};
-    key.op = op;
+    key.kind = op;
     key.m = m;
     key.n = n;
     key.k = k;
@@ -33,14 +33,12 @@ static xsai_q8_key make_key(xsai_op_type_t op, int64_t m, int64_t n, int64_t k,
     return key;
 }
 
-static bool selection_equal(const xsai_op_requirements_t & lhs,
-                            const xsai_op_requirements_t & rhs) {
-    return lhs.selected_policy == rhs.selected_policy &&
-        lhs.selected_capabilities == rhs.selected_capabilities &&
-        lhs.selected_implementation == rhs.selected_implementation &&
-        lhs.selected_tactic == rhs.selected_tactic &&
-        lhs.workspace_size == rhs.workspace_size &&
-        lhs.workspace_alignment == rhs.workspace_alignment;
+static bool selection_equal(const xsai_workspace_requirements_t & lhs,
+                            const xsai_workspace_requirements_t & rhs) {
+    return lhs.dispatch_policy == rhs.dispatch_policy &&
+        lhs.required_capabilities == rhs.required_capabilities &&
+        lhs.size == rhs.size &&
+        lhs.alignment == rhs.alignment;
 }
 
 int main() {
@@ -70,15 +68,15 @@ int main() {
     expect(xsai_weight_refresh_q8(&weight_tensor, q8_row, 1, 32, 1) ==
                XSAI_STATUS_SUCCESS,
            "prepare succeeds while observation is off");
-    xsai_q8_key key = make_key(XSAI_OP_GEMM, 1, 1, 32, 1, &weight_tensor,
-                               xsai_weight_plan(&weight_tensor));
-    xsai_op_plan_t * quiet =
+    xsai_q8_key key = make_key(XSAI_OPERATION_GEMM, 1, 1, 32, 1, &weight_tensor,
+                               xsai_weight_prepared(&weight_tensor));
+    xsai_executor_t * quiet =
         xsai_q8_cache_get_or_create(&op, &key);
-    xsai_op_requirements_t quiet_requirements = {};
+    xsai_workspace_requirements_t quiet_requirements = {};
     quiet_requirements.struct_size = sizeof(quiet_requirements);
     quiet_requirements.abi_version = XSAI_BLAS_ABI_VERSION;
     expect(quiet != nullptr &&
-               xsai_plan_read_requirements(quiet, &quiet_requirements) ==
+               xsai_executor_read_requirements(quiet, &quiet_requirements) ==
                    XSAI_STATUS_SUCCESS,
            "selection while observation is off");
     xsai_observe_export(&sample);
@@ -93,36 +91,35 @@ int main() {
     expect(xsai_weight_refresh_q8(&weight_tensor, q8_row, 1, 32, 1) ==
                XSAI_STATUS_SUCCESS,
            "prepare succeeds while observation is on");
-    key = make_key(XSAI_OP_GEMM, 1, 1, 32, 1, &weight_tensor,
-                   xsai_weight_plan(&weight_tensor));
-    xsai_op_plan_t * plan = xsai_q8_cache_get_or_create(&op, &key);
-    xsai_op_requirements_t requirements = {};
+    key = make_key(XSAI_OPERATION_GEMM, 1, 1, 32, 1, &weight_tensor,
+                   xsai_weight_prepared(&weight_tensor));
+    xsai_executor_t * plan = xsai_q8_cache_get_or_create(&op, &key);
+    xsai_workspace_requirements_t requirements = {};
     requirements.struct_size = sizeof(requirements);
     requirements.abi_version = XSAI_BLAS_ABI_VERSION;
     expect(plan != nullptr &&
-               xsai_plan_read_requirements(plan, &requirements) ==
+               xsai_executor_read_requirements(plan, &requirements) ==
                    XSAI_STATUS_SUCCESS,
            "plan create and workspace read");
     expect(selection_equal(quiet_requirements, requirements),
            "observation does not change the frozen selection");
-    xsai_op_plan_t * again = xsai_q8_cache_get_or_create(&op, &key);
+    xsai_executor_t * again = xsai_q8_cache_get_or_create(&op, &key);
     expect(again == plan, "cache hit does not create another plan");
-    expect(xsai_plan_read_requirements(plan, &requirements) ==
+    expect(xsai_executor_read_requirements(plan, &requirements) ==
                XSAI_STATUS_SUCCESS,
            "second workspace read");
 
     std::vector<unsigned char> workspace(
-        requirements.workspace_size + requirements.workspace_alignment);
+        requirements.size + requirements.alignment);
     void * aligned = workspace.data();
-    if (requirements.workspace_alignment > 1) {
+    if (requirements.alignment > 1) {
         aligned = reinterpret_cast<void *>(
             (reinterpret_cast<uintptr_t>(workspace.data()) +
-             requirements.workspace_alignment - 1) &
-            ~(uintptr_t) (requirements.workspace_alignment - 1));
+             requirements.alignment - 1) &
+            ~(uintptr_t) (requirements.alignment - 1));
     }
     float out = 0.0f;
-    xsai_q8_bind bind = {activation, &out, aligned,
-                             requirements.workspace_size};
+    xsai_q8_bind bind = {activation, &out, aligned, requirements.size};
     expect(xsai_q8_cache_execute(plan, &key, &bind) == XSAI_STATUS_SUCCESS &&
                out == 32.0f,
            "first execute");

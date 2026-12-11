@@ -36,7 +36,7 @@ struct CacheEntry {
     bool general = false;
     xsai_q8_key key{};
     uint64_t general_key = 0;
-    xsai_op_plan_t * plan = nullptr;
+    xsai_executor_t * executor = nullptr;
     std::shared_ptr<std::atomic<int>> inflight = std::make_shared<std::atomic<int>>(0);
 };
 
@@ -53,7 +53,7 @@ uint64_t g_weight_destroy_count = 0;
 int g_order_violations = 0;
 
 struct WeightSlot {
-    xsai_weight_plan_t * plan = nullptr;
+    xsai_prepared_weight_t * prepared = nullptr;
     void * arena = nullptr;
     size_t arena_bytes = 0;
     void * payload = nullptr;
@@ -66,7 +66,7 @@ std::unordered_map<const void *, WeightSlot> g_weights;
 uint64_t g_prepared_peak_bytes = 0;
 
 bool key_equal(const xsai_q8_key & lhs, const xsai_q8_key & rhs) {
-    return lhs.fingerprint == rhs.fingerprint && lhs.op == rhs.op &&
+    return lhs.fingerprint == rhs.fingerprint && lhs.kind == rhs.kind &&
         lhs.m == rhs.m && lhs.k == rhs.k && lhs.n == rhs.n &&
         lhs.blocks == rhs.blocks &&
         lhs.weight_generation == rhs.weight_generation &&
@@ -89,18 +89,18 @@ void note_weight_destroy(bool require_op) {
     ++g_weight_destroy_count;
 }
 
-void destroy_plan_locked(xsai_op_plan_t * plan) {
-    xsai_op_plan_destroy(plan);
+void destroy_executor_locked(xsai_executor_t * executor) {
+    xsai_executor_destroy(executor);
     note_op_destroy_locked();
 }
 
 void wait_and_destroy(CacheEntry entry) {
-    if (entry.plan == nullptr) {
+    if (entry.executor == nullptr) {
         return;
     }
     std::unique_lock<std::mutex> lock(g_mu);
     g_cv.wait(lock, [&] { return entry.inflight->load() == 0; });
-    destroy_plan_locked(entry.plan);
+    destroy_executor_locked(entry.executor);
 }
 
 bool layout_supported(const xsai_q8_key * key) {
@@ -113,10 +113,76 @@ bool layout_supported(const xsai_q8_key * key) {
     if (key->blocks != (key->k + 31) / 32) {
         return false;
     }
-    return key->op == XSAI_OP_GEMM;
+    return key->kind == XSAI_OPERATION_GEMM;
 }
 
 }  // namespace
+
+namespace {
+
+uint64_t hash_mix(uint64_t hash, const void * data, size_t size) {
+    const auto * bytes = static_cast<const uint8_t *>(data);
+    for (size_t i = 0; i < size; ++i) {
+        hash ^= bytes[i];
+        hash *= UINT64_C(1099511628211);
+    }
+    return hash;
+}
+
+template <typename T>
+uint64_t hash_value(uint64_t hash, const T & value) {
+    return hash_mix(hash, &value, sizeof(value));
+}
+
+uint64_t hash_tensor(uint64_t hash, const xsai_tensor_t & tensor) {
+    hash = hash_value(hash, tensor.device);
+    hash = hash_value(hash, tensor.ndim);
+    hash = hash_value(hash, tensor.dtype);
+    hash = hash_value(hash, tensor.byte_offset);
+    hash = hash_value(hash, tensor.shape != nullptr);
+    hash = hash_value(hash, tensor.strides != nullptr);
+    for (int32_t dim = 0; tensor.shape != nullptr && dim < tensor.ndim; ++dim) {
+        hash = hash_value(hash, tensor.shape[dim]);
+        if (tensor.strides != nullptr) {
+            hash = hash_value(hash, tensor.strides[dim]);
+        }
+    }
+    return hash;
+}
+
+}  // namespace
+
+uint64_t xsai_operation_fingerprint(const xsai_operation_t * operation) {
+    if (operation == nullptr || operation->struct_size < sizeof(*operation) ||
+        operation->abi_version != XSAI_BLAS_ABI_VERSION ||
+        operation->kind < 0 || operation->kind >= XSAI_OPERATION_COUNT) {
+        return 0;
+    }
+    uint64_t hash = UINT64_C(1469598103934665603);
+    hash = hash_value(hash, operation->struct_size);
+    hash = hash_value(hash, operation->abi_version);
+    hash = hash_value(hash, operation->kind);
+    hash = hash_value(hash, operation->input_count);
+    hash = hash_value(hash, operation->output_count);
+    for (uint32_t i = 0; operation->inputs != nullptr && i < operation->input_count; ++i) {
+        hash = hash_tensor(hash, operation->inputs[i]);
+    }
+    for (uint32_t i = 0; operation->outputs != nullptr && i < operation->output_count; ++i) {
+        hash = hash_tensor(hash, operation->outputs[i]);
+    }
+    if (operation->attributes != nullptr) {
+        uint32_t size = 0;
+        std::memcpy(&size, operation->attributes, sizeof(size));
+        if (size != 0) {
+            hash = hash_mix(hash, operation->attributes, size);
+        }
+    }
+    if (operation->dispatch != nullptr) {
+        hash = hash_mix(hash, operation->dispatch, operation->dispatch->struct_size);
+    }
+    hash = hash_value(hash, operation->prepared_weight);
+    return hash != 0 ? hash : 1;
+}
 
 bool xsai_q8_key_seal(xsai_q8_key * key) {
     if (key == nullptr || key->blocks <= 0) {
@@ -124,7 +190,7 @@ bool xsai_q8_key_seal(xsai_q8_key * key) {
     }
     xsai_q8_call parts;
     xsai_q8_call_init(key, nullptr, &parts);
-    key->fingerprint = xsai_op_call_fingerprint(&parts.call);
+    key->fingerprint = xsai_operation_fingerprint(&parts.operation);
     return key->fingerprint != 0;
 }
 
@@ -173,26 +239,23 @@ void xsai_q8_call_init(const xsai_q8_key * key, const xsai_q8_bind * bind,
     parts->output.dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     parts->output.shape = parts->c_shape;
 
-    parts->params.struct_size = sizeof(parts->params);
-    parts->params.abi_version = XSAI_BLAS_ABI_VERSION;
-    parts->params.b_format = XSAI_QUANT_I8_WHOLE_K;
+    parts->attributes.struct_size = sizeof(parts->attributes);
+    parts->attributes.abi_version = XSAI_BLAS_ABI_VERSION;
+    parts->attributes.b_format = XSAI_QUANT_I8_WHOLE_K;
 
-    parts->call.struct_size = sizeof(parts->call);
-    parts->call.abi_version = XSAI_BLAS_ABI_VERSION;
-    parts->call.op = key->op;
-    parts->call.input_count = 3;
-    parts->call.inputs = parts->inputs;
-    parts->call.output_count = 1;
-    parts->call.outputs = &parts->output;
-    parts->call.op_params = &parts->params;
-    parts->call.prepared_weight = key->prepared_weight;
-    if (bind != nullptr) {
-        parts->call.workspace = bind->workspace;
-        parts->call.workspace_size = bind->workspace_size;
-    }
+    parts->operation = {};
+    parts->operation.struct_size = sizeof(parts->operation);
+    parts->operation.abi_version = XSAI_BLAS_ABI_VERSION;
+    parts->operation.kind = XSAI_OPERATION_GEMM;
+    parts->operation.input_count = 3;
+    parts->operation.inputs = parts->inputs;
+    parts->operation.output_count = 1;
+    parts->operation.outputs = &parts->output;
+    parts->operation.attributes = &parts->attributes;
+    parts->operation.prepared_weight = key->prepared_weight;
 }
 
-xsai_op_plan_t * xsai_q8_cache_get_or_create(const void * op,
+xsai_executor_t * xsai_q8_cache_get_or_create(const void * op,
                                              const xsai_q8_key * key,
                                              xsai_status_t * status_out) {
     if (status_out != nullptr) {
@@ -217,7 +280,7 @@ xsai_op_plan_t * xsai_q8_cache_get_or_create(const void * op,
         const auto it = g_cache.find(op);
         if (it != g_cache.end() && !it->second.general && key_equal(it->second.key, *key)) {
             ++g_hit_count;
-            return it->second.plan;
+            return it->second.executor;
         }
         if (it != g_cache.end()) {
             replaced = std::move(it->second);
@@ -237,7 +300,7 @@ xsai_op_plan_t * xsai_q8_cache_get_or_create(const void * op,
 
     xsai_q8_call parts;
     xsai_q8_call_init(key, nullptr, &parts);
-    xsai_op_plan_t * plan = nullptr;
+    xsai_executor_t * executor = nullptr;
     xsai_status_t status = XSAI_STATUS_SUCCESS;
     {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -245,10 +308,10 @@ xsai_op_plan_t * xsai_q8_cache_get_or_create(const void * op,
     }
     {
         ObserveSpan span(XSAI_OBS_PLAN_CREATE);
-        status = xsai_op_plan_create(&parts.call, &plan);
+        status = xsai_executor_create(&parts.operation, &executor);
     }
-    if (status != XSAI_STATUS_SUCCESS || plan == nullptr) {
-        xsai_op_plan_destroy(plan);
+    if (status != XSAI_STATUS_SUCCESS || executor == nullptr) {
+        xsai_executor_destroy(executor);
         if (status_out != nullptr) {
             *status_out = status != XSAI_STATUS_SUCCESS ? status
                                                         : XSAI_STATUS_UNSUPPORTED;
@@ -260,7 +323,7 @@ xsai_op_plan_t * xsai_q8_cache_get_or_create(const void * op,
     {
         std::lock_guard<std::mutex> lock(g_mu);
         if (key->weight_identity != nullptr && key->weight_identity == g_refreshing) {
-            destroy_plan_locked(plan);
+            destroy_executor_locked(executor);
             if (status_out != nullptr) {
                 *status_out = XSAI_STATUS_PREPARATION_REQUIRED;
             }
@@ -269,7 +332,7 @@ xsai_op_plan_t * xsai_q8_cache_get_or_create(const void * op,
         const auto existing = g_cache.find(op);
         CacheEntry created;
         created.key = *key;
-        created.plan = plan;
+        created.executor = executor;
         created.inflight = std::make_shared<std::atomic<int>>(0);
         if (existing != g_cache.end()) {
             stale = std::move(existing->second);
@@ -283,10 +346,10 @@ xsai_op_plan_t * xsai_q8_cache_get_or_create(const void * op,
     if (have_stale) {
         wait_and_destroy(std::move(stale));
     }
-    return plan;
+    return executor;
 }
 
-xsai_op_plan_t * xsai_q8_cache_lookup(const void * op,
+xsai_executor_t * xsai_q8_cache_lookup(const void * op,
                                       const xsai_q8_key * key) {
     if (op == nullptr || key == nullptr) {
         return nullptr;
@@ -296,20 +359,20 @@ xsai_op_plan_t * xsai_q8_cache_lookup(const void * op,
     if (it == g_cache.end() || it->second.general || !key_equal(it->second.key, *key)) {
         return nullptr;
     }
-    return it->second.plan;
+    return it->second.executor;
 }
 
-xsai_status_t xsai_q8_cache_execute(xsai_op_plan_t * plan,
+xsai_status_t xsai_q8_cache_execute(xsai_executor_t * executor,
                                     const xsai_q8_key * key,
                                     const xsai_q8_bind * bind) {
-    if (plan == nullptr || key == nullptr || bind == nullptr) {
+    if (executor == nullptr || key == nullptr || bind == nullptr) {
         return XSAI_STATUS_INVALID_ARGUMENT;
     }
     std::shared_ptr<std::atomic<int>> inflight;
     {
         std::lock_guard<std::mutex> lock(g_mu);
         for (auto & entry : g_cache) {
-            if (entry.second.plan == plan) {
+            if (entry.second.executor == executor) {
                 inflight = entry.second.inflight;
                 inflight->fetch_add(1);
                 break;
@@ -324,7 +387,8 @@ xsai_status_t xsai_q8_cache_execute(xsai_op_plan_t * plan,
     xsai_status_t status = XSAI_STATUS_SUCCESS;
     {
         ObserveSpan span(XSAI_OBS_EXECUTE);
-        status = xsai_op_plan_execute(plan, &parts.call);
+        status = xsai_executor_run(executor, &parts.operation,
+                                   bind->workspace, bind->workspace_size);
     }
     if (status == XSAI_STATUS_SUCCESS) {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -335,23 +399,24 @@ xsai_status_t xsai_q8_cache_execute(xsai_op_plan_t * plan,
     return status;
 }
 
-xsai_op_type_t xsai_plan_cached_op(const void * op) {
+xsai_operation_kind_t xsai_plan_cached_kind(const void * op) {
     std::lock_guard<std::mutex> lock(g_mu);
     const auto it = g_cache.find(op);
     if (it == g_cache.end() || it->second.general) {
-        return (xsai_op_type_t) -1;
+        return -1;
     }
-    return it->second.key.op;
+    return it->second.key.kind;
 }
 
-xsai_op_plan_t * xsai_general_cache_get_or_create(const void * op,
+xsai_executor_t * xsai_general_cache_get_or_create(
+                                                  const void * op,
                                                   uint64_t key,
-                                                  const xsai_op_call_t * call_template,
+                                                  const xsai_operation_t * operation_template,
                                                   xsai_status_t * status_out) {
     if (status_out != nullptr) {
         *status_out = XSAI_STATUS_SUCCESS;
     }
-    if (op == nullptr || call_template == nullptr || key == 0) {
+    if (op == nullptr || operation_template == nullptr || key == 0) {
         if (status_out != nullptr) {
             *status_out = XSAI_STATUS_INVALID_ARGUMENT;
         }
@@ -365,7 +430,7 @@ xsai_op_plan_t * xsai_general_cache_get_or_create(const void * op,
         if (it != g_cache.end() && it->second.general &&
             it->second.general_key == key) {
             ++g_hit_count;
-            return it->second.plan;
+            return it->second.executor;
         }
         if (it != g_cache.end()) {
             replaced = std::move(it->second);
@@ -377,7 +442,7 @@ xsai_op_plan_t * xsai_general_cache_get_or_create(const void * op,
         wait_and_destroy(std::move(replaced));
     }
 
-    xsai_op_plan_t * plan = nullptr;
+    xsai_executor_t * executor = nullptr;
     xsai_status_t status = XSAI_STATUS_SUCCESS;
     {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -385,10 +450,10 @@ xsai_op_plan_t * xsai_general_cache_get_or_create(const void * op,
     }
     {
         ObserveSpan span(XSAI_OBS_PLAN_CREATE);
-        status = xsai_op_plan_create(call_template, &plan);
+        status = xsai_executor_create(operation_template, &executor);
     }
-    if (status != XSAI_STATUS_SUCCESS || plan == nullptr) {
-        xsai_op_plan_destroy(plan);
+    if (status != XSAI_STATUS_SUCCESS || executor == nullptr) {
+        xsai_executor_destroy(executor);
         if (status_out != nullptr) {
             *status_out = status != XSAI_STATUS_SUCCESS ? status
                                                         : XSAI_STATUS_UNSUPPORTED;
@@ -397,7 +462,7 @@ xsai_op_plan_t * xsai_general_cache_get_or_create(const void * op,
     }
 
     CacheEntry created;
-    created.plan = plan;
+    created.executor = executor;
     created.inflight = std::make_shared<std::atomic<int>>(0);
     created.general = true;
     created.general_key = key;
@@ -418,10 +483,10 @@ xsai_op_plan_t * xsai_general_cache_get_or_create(const void * op,
     if (have_stale) {
         wait_and_destroy(std::move(stale));
     }
-    return plan;
+    return executor;
 }
 
-xsai_op_plan_t * xsai_general_cache_lookup(const void * op, uint64_t key) {
+xsai_executor_t * xsai_general_cache_lookup(const void * op, uint64_t key) {
     if (op == nullptr) {
         return nullptr;
     }
@@ -431,19 +496,20 @@ xsai_op_plan_t * xsai_general_cache_lookup(const void * op, uint64_t key) {
         it->second.general_key != key) {
         return nullptr;
     }
-    return it->second.plan;
+    return it->second.executor;
 }
 
-xsai_status_t xsai_general_cache_execute(xsai_op_plan_t * plan,
-                                         const xsai_op_call_t * call) {
-    if (plan == nullptr || call == nullptr) {
+xsai_status_t xsai_general_cache_execute(
+        xsai_executor_t * executor, const xsai_operation_t * operation,
+        void * workspace, size_t workspace_size) {
+    if (executor == nullptr || operation == nullptr) {
         return XSAI_STATUS_INVALID_ARGUMENT;
     }
     std::shared_ptr<std::atomic<int>> inflight;
     {
         std::lock_guard<std::mutex> lock(g_mu);
         for (auto & entry : g_cache) {
-            if (entry.second.plan == plan && entry.second.general) {
+            if (entry.second.executor == executor && entry.second.general) {
                 inflight = entry.second.inflight;
                 inflight->fetch_add(1);
                 break;
@@ -456,7 +522,7 @@ xsai_status_t xsai_general_cache_execute(xsai_op_plan_t * plan,
     xsai_status_t status = XSAI_STATUS_SUCCESS;
     {
         ObserveSpan span(XSAI_OBS_EXECUTE);
-        status = xsai_op_plan_execute(plan, call);
+        status = xsai_executor_run(executor, operation, workspace, workspace_size);
     }
     if (status == XSAI_STATUS_SUCCESS) {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -467,10 +533,11 @@ xsai_status_t xsai_general_cache_execute(xsai_op_plan_t * plan,
     return status;
 }
 
-xsai_status_t xsai_plan_read_requirements(
-    const xsai_op_plan_t * plan, xsai_op_requirements_t * requirements) {
+xsai_status_t xsai_executor_read_requirements(
+    const xsai_executor_t * executor,
+    xsai_workspace_requirements_t * requirements) {
     ObserveSpan span(XSAI_OBS_WORKSPACE);
-    return xsai_op_plan_get_requirements(plan, requirements);
+    return xsai_executor_workspace(executor, requirements);
 }
 
 uint64_t xsai_plan_create_count(void) {
@@ -572,8 +639,8 @@ void destroy_weight_slot(const void * tensor, bool require_op) {
         slot = it->second;
         g_weights.erase(it);
     }
-    if (slot.plan != nullptr) {
-        xsai_weight_plan_destroy(slot.plan);
+    if (slot.prepared != nullptr) {
+        xsai_prepared_weight_destroy(slot.prepared);
         note_weight_destroy(require_op);
     }
     std::free(slot.arena);
@@ -656,9 +723,9 @@ xsai_status_t xsai_weight_refresh_q8(
         std::free(scale);
         return XSAI_STATUS_OUT_OF_MEMORY;
     }
-    const auto * source = static_cast<const uint8_t *>(q8_data);
+    const auto * q8_source = static_cast<const uint8_t *>(q8_data);
     for (int64_t row = 0; row < rows; ++row) {
-        const uint8_t * source_row = source + (size_t)row * (size_t)blocks * 34u;
+        const uint8_t * source_row = q8_source + (size_t)row * (size_t)blocks * 34u;
         int8_t * payload_row = payload + (size_t)row * (size_t)logical_k;
         float amax = 0.0f;
         for (int64_t block = 0; block < blocks; ++block) {
@@ -734,40 +801,39 @@ xsai_status_t xsai_weight_refresh_q8(
     scale_tensor.dtype = {XSAI_DTYPE_CODE_FLOAT, 32, 1};
     scale_tensor.shape = scale_shape;
     scale_tensor.strides = scale_strides;
-    xsai_weight_desc_t desc{};
-    desc.struct_size = sizeof(desc);
-    desc.abi_version = XSAI_BLAS_ABI_VERSION;
-    desc.payload = &payload_tensor;
-    desc.scale = &scale_tensor;
-    desc.format = XSAI_QUANT_I8_WHOLE_K;
-    desc.generation = generation;
-    desc.native_capabilities = XSAI_CAP_AME;
+    xsai_weight_source_t source{};
+    source.struct_size = sizeof(source);
+    source.abi_version = XSAI_BLAS_ABI_VERSION;
+    source.payload = &payload_tensor;
+    source.scale = &scale_tensor;
+    source.format = XSAI_QUANT_I8_WHOLE_K;
+    source.generation = generation;
+    source.native_capabilities = XSAI_CAP_AME;
 
-    xsai_weight_plan_t * plan = nullptr;
-    xsai_status_t status = xsai_weight_plan_create(&desc, &plan);
+    xsai_prepared_weight_t * prepared = nullptr;
+    xsai_status_t status = xsai_prepared_weight_create(&source, &prepared);
     void * arena = nullptr;
     size_t arena_bytes = 0;
     if (status == XSAI_STATUS_SUCCESS) {
-        xsai_weight_requirements_t requirements{};
+        xsai_weight_workspace_t requirements{};
         requirements.struct_size = sizeof(requirements);
         requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-        status = xsai_weight_plan_get_requirements(plan, &requirements);
-        if (status == XSAI_STATUS_SUCCESS && requirements.arena_size) {
-            const size_t alignment =
-                requirements.arena_alignment ? requirements.arena_alignment : 1;
-            if (posix_memalign(&arena, alignment, requirements.arena_size) != 0) {
+        status = xsai_prepared_weight_workspace(prepared, &requirements);
+        if (status == XSAI_STATUS_SUCCESS && requirements.size) {
+            const size_t alignment = requirements.alignment ? requirements.alignment : 1;
+            if (posix_memalign(&arena, alignment, requirements.size) != 0) {
                 arena = nullptr;
                 status = XSAI_STATUS_OUT_OF_MEMORY;
             }
         }
         if (status == XSAI_STATUS_SUCCESS) {
-            arena_bytes = requirements.arena_size;
+            arena_bytes = requirements.size;
             ObserveSpan span(XSAI_OBS_PREPARE);
-            status = xsai_weight_plan_prepare(plan, arena, requirements.arena_size);
+            status = xsai_prepared_weight_prepare(prepared, arena, requirements.size);
         }
     }
     if (status != XSAI_STATUS_SUCCESS) {
-        xsai_weight_plan_destroy(plan);
+        xsai_prepared_weight_destroy(prepared);
         std::free(arena);
         std::free(payload);
         std::free(scale);
@@ -780,7 +846,7 @@ xsai_status_t xsai_weight_refresh_q8(
     {
         std::lock_guard<std::mutex> lock(g_weight_mu);
         WeightSlot slot;
-        slot.plan = plan;
+        slot.prepared = prepared;
         slot.arena = arena;
         slot.arena_bytes = arena_bytes;
         slot.payload = payload;
@@ -824,13 +890,13 @@ void xsai_weight_release(const void * tensor) {
     }
 }
 
-const xsai_weight_plan_t * xsai_weight_plan(const void * tensor) {
+const xsai_prepared_weight_t * xsai_weight_prepared(const void * tensor) {
     std::lock_guard<std::mutex> lock(g_weight_mu);
     const auto it = g_weights.find(tensor);
     if (it == g_weights.end()) {
         return nullptr;
     }
-    return it->second.plan;
+    return it->second.prepared;
 }
 
 uint64_t xsai_weight_generation(const void * tensor) {
@@ -842,12 +908,12 @@ uint64_t xsai_weight_generation(const void * tensor) {
     return it->second.generation;
 }
 
-uint64_t xsai_op_plan_destroy_count(void) {
+uint64_t xsai_executor_destroy_count(void) {
     std::lock_guard<std::mutex> lock(g_mu);
     return g_op_destroy_count;
 }
 
-uint64_t xsai_weight_plan_destroy_count(void) {
+uint64_t xsai_prepared_weight_destroy_count(void) {
     std::lock_guard<std::mutex> lock(g_mu);
     return g_weight_destroy_count;
 }

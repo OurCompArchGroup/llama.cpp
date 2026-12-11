@@ -81,31 +81,38 @@ int main() {
     const enum ggml_op add_op = fx.add.op;
     const enum ggml_op rms_op = fx.rms.op;
 
-    xsai_tensor_view_t inputs[3];
-    xsai_tensor_view_t output;
-    xsai_fused_add_rms_norm_params_t params;
-    xsai_op_call_t call;
-    std::memset(&call, 0, sizeof(call));
-    call.op = (xsai_op_type_t) 99;
+    xsai_tensor_t inputs[3];
+    xsai_tensor_t output;
+    xsai_fused_add_rms_norm_attributes_t attributes;
+    xsai_operation_t operation;
+    std::memset(&operation, 0, sizeof(operation));
+    operation.kind = (xsai_operation_kind_t) 99;
 
     xsai_add_rms_fusion_decision_t decision = xsai_match_add_rms_norm(
-        &fx.graph, &fx.rms, inputs, &output, &params, &call);
+        &fx.graph, &fx.rms, inputs, &output, &attributes, &operation);
     expect(decision == XSAI_FUSION_ACCEPT, "all five conditions accept");
-    expect(call.op == XSAI_OP_FUSED_ADD_RMS_NORM, "accepted call is the fused op");
-    expect(call.input_count == 3, "fused call has lhs rhs and weight");
-    expect(params.eps == 1.0e-5f, "eps is copied unchanged");
+    expect(operation.kind == XSAI_OPERATION_FUSED_ADD_RMS_NORM, "accepted call is the fused op");
+    expect(operation.input_count == 3, "fused call has lhs rhs and weight");
+    expect(attributes.epsilon == 1.0e-5f, "eps is copied unchanged");
     expect(fx.add.op == add_op && fx.rms.op == rms_op, "graph ops are not rewritten");
 
-    xsai_op_plan_t * plan = nullptr;
-    expect(xsai_op_plan_create(&call, &plan) == XSAI_STATUS_SUCCESS,
+    xsai_executor_t * executor = nullptr;
+    expect(xsai_executor_create(&operation, &executor) == XSAI_STATUS_SUCCESS,
            "accepted call has a fused implementation");
+    xsai_workspace_requirements_t requirements = {};
+    requirements.struct_size = sizeof(requirements);
+    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
+    expect(xsai_executor_workspace(executor, &requirements) == XSAI_STATUS_SUCCESS,
+           "fused executor reports workspace");
+    std::vector<unsigned char> workspace(requirements.size, 0);
     fx.add.op = GGML_OP_NONE;
     float executed[4] = {9, 9, 9, 9};
     output.data = executed;
-    expect(xsai_op_plan_execute(plan, &call) == XSAI_STATUS_SUCCESS,
+    expect(xsai_executor_run(executor, &operation, workspace.data(), workspace.size()) ==
+               XSAI_STATUS_SUCCESS,
            "execute does not trace the previous add");
     expect(executed[0] != 9.0f, "fused execute wrote the output");
-    xsai_op_plan_destroy(plan);
+    xsai_executor_destroy(executor);
     fx.add.op = add_op;
 
     make_fixture(&fx);
@@ -114,16 +121,17 @@ int main() {
     fx.extra.src[0] = &fx.add;
     fx.nodes[2] = &fx.extra;
     fx.graph.n_nodes = 3;
-    call.op = (xsai_op_type_t) 99;
+    operation.kind = (xsai_operation_kind_t) 99;
     decision = xsai_match_add_rms_norm(&fx.graph, &fx.rms, inputs, &output,
-                                           &params, &call);
+                                           &attributes, &operation);
     expect(decision == XSAI_FUSION_EXTRA_CONSUMER, "extra consumer does not fuse");
-    expect(call.op == (xsai_op_type_t) 99, "rejected match leaves the call untouched");
+    expect(operation.kind == (xsai_operation_kind_t) 99,
+           "rejected match leaves the call untouched");
 
     make_fixture(&fx);
     fx.add.flags = GGML_TENSOR_FLAG_OUTPUT;
     decision = xsai_match_add_rms_norm(&fx.graph, &fx.rms, inputs, &output,
-                                           &params, &call);
+                                           &attributes, &operation);
     expect(decision == XSAI_FUSION_EXTRA_CONSUMER, "graph output is an extra consumer");
 
     make_fixture(&fx);
@@ -135,38 +143,38 @@ int main() {
     fx.weight.nb[1] = sizeof(float) * 8;
     fx.lhs.nb[1] = sizeof(float) * 8;
     decision = xsai_match_add_rms_norm(&fx.graph, &fx.rms, inputs, &output,
-                                           &params, &call);
+                                           &attributes, &operation);
     expect(decision == XSAI_FUSION_DTYPE_SHAPE_LAYOUT, "strided layout does not fuse");
 
     make_fixture(&fx);
     fx.weight.type = GGML_TYPE_F16;
     decision = xsai_match_add_rms_norm(&fx.graph, &fx.rms, inputs, &output,
-                                           &params, &call);
+                                           &attributes, &operation);
     expect(decision == XSAI_FUSION_DTYPE_SHAPE_LAYOUT, "dtype mismatch does not fuse");
 
     make_fixture(&fx);
     fx.rms.data = fx.weight.data;
     decision = xsai_match_add_rms_norm(&fx.graph, &fx.rms, inputs, &output,
-                                           &params, &call);
+                                           &attributes, &operation);
     expect(decision == XSAI_FUSION_ALIAS, "alias onto the weight does not fuse");
 
     make_fixture(&fx);
     float bad_eps = -1.0f;
     std::memcpy(fx.rms.op_params, &bad_eps, sizeof(bad_eps));
     decision = xsai_match_add_rms_norm(&fx.graph, &fx.rms, inputs, &output,
-                                           &params, &call);
+                                           &attributes, &operation);
     expect(decision == XSAI_FUSION_EPS_ROUNDING, "negative eps does not fuse");
 
     make_fixture(&fx);
     fx.add.op = GGML_OP_MUL;
     decision = xsai_match_add_rms_norm(&fx.graph, &fx.rms, inputs, &output,
-                                           &params, &call);
+                                           &attributes, &operation);
     expect(decision == XSAI_FUSION_NOT_PATTERN, "mul then rms_norm is not the pattern");
 
     make_fixture(&fx);
     fx.rms.data = fx.lhs.data;
     decision = xsai_match_add_rms_norm(&fx.graph, &fx.rms, inputs, &output,
-                                           &params, &call);
+                                           &attributes, &operation);
     expect(decision == XSAI_FUSION_ACCEPT, "exact alias onto an add input is safe");
 
     if (g_failures != 0) {

@@ -455,8 +455,9 @@ if (GGML_XSAI_BACKEND AND GGML_XSAI_BACKEND_TESTS AND NOT GGML_SYSTEM_ARCH STREQ
     if (NOT XSAI_BLAS_HOME OR NOT XSAI_BLAS_LIBRARY)
         message(FATAL_ERROR "GGML_XSAI_BACKEND_TESTS requires XSAI_BLAS_HOME and XSAI_BLAS_LIBRARY")
     endif()
-    if (NOT EXISTS "${XSAI_BLAS_HOME}/include/xsai_blas.h")
-        message(FATAL_ERROR "xsai-blas headers not found under ${XSAI_BLAS_HOME}/include")
+    if (NOT EXISTS "${XSAI_BLAS_HOME}/include/xsai/operations.h" OR
+        NOT EXISTS "${XSAI_BLAS_HOME}/include/xsai/weights.h")
+        message(FATAL_ERROR "XSAI ABI6 headers not found under ${XSAI_BLAS_HOME}/include/xsai")
     endif()
     if (NOT EXISTS "${XSAI_BLAS_LIBRARY}")
         message(FATAL_ERROR "xsai-blas library not found: ${XSAI_BLAS_LIBRARY}")

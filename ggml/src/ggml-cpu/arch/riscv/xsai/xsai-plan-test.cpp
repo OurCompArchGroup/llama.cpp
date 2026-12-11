@@ -28,11 +28,11 @@ static void pack_row(uint8_t * dst, uint16_t scale_bits, int8_t code, int64_t k)
     }
 }
 
-static xsai_q8_key make_key(xsai_op_type_t op, int64_t m, int64_t n, int64_t k,
+static xsai_q8_key make_key(xsai_operation_kind_t op, int64_t m, int64_t n, int64_t k,
                             uint64_t generation, const void * identity,
-                            const xsai_weight_plan_t * prepared) {
+                            const xsai_prepared_weight_t * prepared) {
     xsai_q8_key key = {};
-    key.op = op;
+    key.kind = op;
     key.m = m;
     key.n = n;
     key.k = k;
@@ -52,19 +52,19 @@ static void * align_workspace(std::vector<unsigned char> & storage,
         ~(uintptr_t) (effective - 1));
 }
 
-static bool workspace_from_requirements(const xsai_op_plan_t * plan,
+static bool workspace_from_requirements(const xsai_executor_t * plan,
                                         std::vector<unsigned char> & storage,
                                         size_t & size) {
-    xsai_op_requirements_t requirements = {};
+    xsai_workspace_requirements_t requirements = {};
     requirements.struct_size = sizeof(requirements);
     requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    if (xsai_op_plan_get_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
+    if (xsai_executor_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
         return false;
     }
-    const size_t alignment = requirements.workspace_alignment == 0
-        ? 1 : requirements.workspace_alignment;
-    storage.assign(requirements.workspace_size + alignment, 0);
-    size = requirements.workspace_size;
+    const size_t alignment = requirements.alignment == 0
+        ? 1 : requirements.alignment;
+    storage.assign(requirements.size + alignment, 0);
+    size = requirements.size;
     return true;
 }
 
@@ -95,17 +95,17 @@ int main() {
     expect(xsai_weight_refresh_q8(&weight_tensor, packed, n, k, 1) ==
                XSAI_STATUS_SUCCESS,
            "Q8 refresh converts and prepares the weight");
-    const xsai_weight_plan_t * prepared = xsai_weight_plan(&weight_tensor);
+    const xsai_prepared_weight_t * prepared = xsai_weight_prepared(&weight_tensor);
     expect(prepared != nullptr, "refresh publishes a prepared weight");
     expect(xsai_prepared_bytes() > 0, "prepared weight reports owned bytes");
 
-    xsai_q8_key key = make_key(XSAI_OP_GEMM, m, n, k, 1, &weight_tensor, prepared);
+    xsai_q8_key key = make_key(XSAI_OPERATION_GEMM, m, n, k, 1, &weight_tensor, prepared);
     expect(key.fingerprint != 0, "template call fingerprints");
     expect(xsai_q8_cache_get_or_create(&other_op, &key, nullptr) != nullptr,
            "first work_size creates a plan");
-    xsai_op_plan_t * plan = xsai_q8_cache_lookup(&other_op, &key);
+    xsai_executor_t * plan = xsai_q8_cache_lookup(&other_op, &key);
     expect(plan != nullptr, "lookup finds the cached plan");
-    expect(xsai_plan_cached_op(&other_op) == XSAI_OP_GEMM,
+    expect(xsai_plan_cached_kind(&other_op) == XSAI_OPERATION_GEMM,
            "M > 1 caches a GEMM plan");
 
     std::vector<unsigned char> storage;
@@ -113,11 +113,11 @@ int main() {
     expect(workspace_from_requirements(plan, storage, workspace_size) &&
                workspace_size > 0,
            "dynamic I8 plan reports workspace");
-    xsai_op_requirements_t requirements = {};
+    xsai_workspace_requirements_t requirements = {};
     requirements.struct_size = sizeof(requirements);
     requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    xsai_op_plan_get_requirements(plan, &requirements);
-    void * aligned = align_workspace(storage, requirements.workspace_alignment);
+    xsai_executor_read_requirements(plan, &requirements);
+    void * aligned = align_workspace(storage, requirements.alignment);
 
     float out_a[m * n];
     float out_b[m * n];
@@ -166,13 +166,13 @@ int main() {
 
     /* M = 1 is the vector form through the same prepared weight. */
     xsai_q8_key vector =
-        make_key(XSAI_OP_GEMM, 1, n, k, 1, &weight_tensor, prepared);
+        make_key(XSAI_OPERATION_GEMM, 1, n, k, 1, &weight_tensor, prepared);
     expect(vector.fingerprint != key.fingerprint,
            "vector and matrix keys differ");
-    xsai_op_plan_t * vector_plan =
+    xsai_executor_t * vector_plan =
         xsai_q8_cache_get_or_create(&vector_tensor, &vector, nullptr);
     expect(vector_plan != nullptr, "M = 1 creates a plan");
-    expect(xsai_plan_cached_op(&vector_tensor) == XSAI_OP_GEMM,
+    expect(xsai_plan_cached_kind(&vector_tensor) == XSAI_OPERATION_GEMM,
            "M = 1 caches a GEMM plan");
     std::vector<unsigned char> vector_storage;
     size_t vector_workspace = 0;
@@ -182,9 +182,9 @@ int main() {
     requirements = {};
     requirements.struct_size = sizeof(requirements);
     requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    xsai_op_plan_get_requirements(vector_plan, &requirements);
+    xsai_executor_read_requirements(vector_plan, &requirements);
     void * vector_aligned = align_workspace(vector_storage,
-                                          requirements.workspace_alignment);
+                                          requirements.alignment);
     float vector_out[n];
     std::memset(vector_out, 0, sizeof(vector_out));
     xsai_q8_bind vector_bind = {single_activation, vector_out, vector_aligned,
@@ -207,10 +207,10 @@ int main() {
     expect(xsai_weight_refresh_q8(&wide_tensor, wide_packed, n, wide_k, 1) ==
                XSAI_STATUS_SUCCESS,
            "K = 40 weight prepares");
-    xsai_q8_key wide = make_key(XSAI_OP_GEMM, m, n, wide_k, 1, &wide_tensor,
-                                xsai_weight_plan(&wide_tensor));
+    xsai_q8_key wide = make_key(XSAI_OPERATION_GEMM, m, n, wide_k, 1, &wide_tensor,
+                                xsai_weight_prepared(&wide_tensor));
     const uint64_t creates_before_wide = xsai_plan_create_count();
-    xsai_op_plan_t * wide_plan =
+    xsai_executor_t * wide_plan =
         xsai_q8_cache_get_or_create(&vector_tensor, &wide, nullptr);
     expect(wide_plan != nullptr,
            "changing K creates a new plan");
@@ -224,13 +224,13 @@ int main() {
            "generation refresh replaces the weight plan");
     expect(xsai_destroy_order_ok(),
            "refresh destroys op plans before the weight plan");
-    const xsai_weight_plan_t * regenerated = xsai_weight_plan(&weight_tensor);
+    const xsai_prepared_weight_t * regenerated = xsai_weight_prepared(&weight_tensor);
     expect(regenerated != nullptr && regenerated != prepared,
            "refresh publishes a new prepared weight");
-    xsai_q8_key life = make_key(XSAI_OP_GEMM, m, n, k, 2, &weight_tensor,
+    xsai_q8_key life = make_key(XSAI_OPERATION_GEMM, m, n, k, 2, &weight_tensor,
                                 regenerated);
     const uint64_t creates_before_life = xsai_plan_create_count();
-    xsai_op_plan_t * life_plan =
+    xsai_executor_t * life_plan =
         xsai_q8_cache_get_or_create(&other_op, &life, nullptr);
     expect(life_plan != nullptr &&
                xsai_plan_create_count() == creates_before_life + 1,
@@ -244,9 +244,9 @@ int main() {
     requirements = {};
     requirements.struct_size = sizeof(requirements);
     requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    xsai_op_plan_get_requirements(life_plan, &requirements);
+    xsai_executor_read_requirements(life_plan, &requirements);
     void * life_aligned = align_workspace(life_storage,
-                                          requirements.workspace_alignment);
+                                          requirements.alignment);
     float life_out[m * n];
     std::memset(life_out, 0, sizeof(life_out));
     xsai_q8_bind life_bind = {activation, life_out, life_aligned, life_workspace};
@@ -267,9 +267,9 @@ int main() {
     for (float & value : scale_activation) {
         value = 1.0f;
     }
-    xsai_q8_key scaled = make_key(XSAI_OP_GEMM, 1, 1, scale_k, 1, &scale_tensor,
-                                  xsai_weight_plan(&scale_tensor));
-    xsai_op_plan_t * scale_plan =
+    xsai_q8_key scaled = make_key(XSAI_OPERATION_GEMM, 1, 1, scale_k, 1, &scale_tensor,
+                                  xsai_weight_prepared(&scale_tensor));
+    xsai_executor_t * scale_plan =
         xsai_q8_cache_get_or_create(&vector_tensor, &scaled, nullptr);
     std::vector<unsigned char> scale_storage;
     size_t scale_workspace = 0;
@@ -280,9 +280,9 @@ int main() {
     requirements = {};
     requirements.struct_size = sizeof(requirements);
     requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    xsai_op_plan_get_requirements(scale_plan, &requirements);
+    xsai_executor_read_requirements(scale_plan, &requirements);
     void * scale_aligned = align_workspace(scale_storage,
-                                           requirements.workspace_alignment);
+                                           requirements.alignment);
     float scale_out = 0.0f;
     xsai_q8_bind scale_bind = {scale_activation, &scale_out, scale_aligned,
                                scale_workspace};
@@ -303,7 +303,7 @@ int main() {
     xsai_weight_release(&weight_tensor);
     xsai_weight_release(&wide_tensor);
     xsai_weight_release(&scale_tensor);
-    expect(xsai_weight_plan(&weight_tensor) == nullptr,
+    expect(xsai_weight_prepared(&weight_tensor) == nullptr,
            "release drops the weight plan");
     expect(xsai_destroy_order_ok(),
            "release destroys op plans before the weight plan");

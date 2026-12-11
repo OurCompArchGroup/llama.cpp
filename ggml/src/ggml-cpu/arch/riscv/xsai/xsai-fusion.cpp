@@ -1,5 +1,7 @@
 #include "xsai-fusion.h"
 
+#include "xsai-plan.h"
+
 #include "ggml-impl.h"
 
 #include <cmath>
@@ -133,8 +135,8 @@ bool alias_safe(const ggml_tensor * output, const ggml_tensor * lhs,
     return true;
 }
 
-void bind_tensor(xsai_tensor_view_t * slot, const ggml_tensor * tensor) {
-    *slot = xsai_tensor_view_t{};
+void bind_tensor(xsai_tensor_t * slot, const ggml_tensor * tensor) {
+    *slot = xsai_tensor_t{};
     slot->data = tensor->data;
     slot->device = {XSAI_DEVICE_CPU, 0};
     slot->ndim = GGML_MAX_DIMS;
@@ -168,14 +170,14 @@ xsai_add_rms_fusion_decision_t decide(const xsai_add_rms_fusion_facts_t & facts)
 
 /*
  * The library owns the decision on whether the op has a usable kernel. The
- * answer depends only on the call metadata, so one successful probe per
+ * answer depends only on the operation metadata, so one successful probe per
  * fingerprint is enough; data pointers and workspace are not part of it.
  */
 std::mutex g_probe_mu;
 std::unordered_set<uint64_t> g_probe_ok;
 
-bool implementation_available(const xsai_op_call_t * call) {
-    const uint64_t key = xsai_op_call_fingerprint(call);
+bool implementation_available(const xsai_operation_t * operation) {
+    const uint64_t key = xsai_operation_fingerprint(operation);
     if (key == 0) {
         return false;
     }
@@ -185,9 +187,10 @@ bool implementation_available(const xsai_op_call_t * call) {
             return true;
         }
     }
-    xsai_op_plan_t * plan = nullptr;
-    const xsai_status_t status = xsai_op_plan_create(call, &plan);
-    xsai_op_plan_destroy(plan);
+    xsai_workspace_requirements_t requirements = {};
+    requirements.struct_size = sizeof(requirements);
+    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
+    const xsai_status_t status = xsai_operation_workspace(operation, &requirements);
     if (status != XSAI_STATUS_SUCCESS) {
         return false;
     }
@@ -201,10 +204,10 @@ bool implementation_available(const xsai_op_call_t * call) {
 xsai_add_rms_fusion_decision_t xsai_match_add_rms_norm(
     const ggml_cgraph * graph,
     const ggml_tensor * rms_norm,
-    xsai_tensor_view_t inputs[3],
-    xsai_tensor_view_t * output,
-    xsai_fused_add_rms_norm_params_t * params,
-    xsai_op_call_t * call) {
+    xsai_tensor_t inputs[3],
+    xsai_tensor_t * output,
+    xsai_fused_add_rms_norm_attributes_t * attributes,
+    xsai_operation_t * operation) {
     xsai_add_rms_fusion_facts_t facts = {};
     facts.struct_size = sizeof(facts);
 
@@ -238,30 +241,30 @@ xsai_add_rms_fusion_decision_t xsai_match_add_rms_norm(
     facts.alias_safe = alias_safe(rms_norm, lhs, rhs, weight) ? 1 : 0;
 
     /* Probe on locals so a rejected match leaves the caller slots untouched. */
-    xsai_tensor_view_t probe_inputs[3];
-    xsai_tensor_view_t probe_output;
+    xsai_tensor_t probe_inputs[3];
+    xsai_tensor_t probe_output;
     bind_tensor(&probe_inputs[0], lhs);
     bind_tensor(&probe_inputs[1], rhs);
     bind_tensor(&probe_inputs[2], weight);
     bind_tensor(&probe_output, rms_norm);
-    xsai_fused_add_rms_norm_params_t probe_params = {};
-    probe_params.struct_size = sizeof(probe_params);
-    probe_params.abi_version = XSAI_BLAS_ABI_VERSION;
-    probe_params.eps = eps;
-    xsai_op_call_t probe_call = {};
-    probe_call.struct_size = sizeof(probe_call);
-    probe_call.abi_version = XSAI_BLAS_ABI_VERSION;
-    probe_call.op = XSAI_OP_FUSED_ADD_RMS_NORM;
-    probe_call.inputs = probe_inputs;
-    probe_call.input_count = 3;
-    probe_call.outputs = &probe_output;
-    probe_call.output_count = 1;
-    probe_call.op_params = &probe_params;
-    facts.fused_implementation_available = implementation_available(&probe_call) ? 1 : 0;
+    xsai_fused_add_rms_norm_attributes_t probe_attributes = {};
+    probe_attributes.struct_size = sizeof(probe_attributes);
+    probe_attributes.abi_version = XSAI_BLAS_ABI_VERSION;
+    probe_attributes.epsilon = eps;
+    xsai_operation_t probe_operation = {};
+    probe_operation.struct_size = sizeof(probe_operation);
+    probe_operation.abi_version = XSAI_BLAS_ABI_VERSION;
+    probe_operation.kind = XSAI_OPERATION_FUSED_ADD_RMS_NORM;
+    probe_operation.inputs = probe_inputs;
+    probe_operation.input_count = 3;
+    probe_operation.outputs = &probe_output;
+    probe_operation.output_count = 1;
+    probe_operation.attributes = &probe_attributes;
+    facts.fused_implementation_available = implementation_available(&probe_operation) ? 1 : 0;
 
     const xsai_add_rms_fusion_decision_t decision = decide(facts);
     if (decision != XSAI_FUSION_ACCEPT || inputs == nullptr || output == nullptr ||
-        params == nullptr || call == nullptr) {
+        attributes == nullptr || operation == nullptr) {
         return decision;
     }
 
@@ -269,10 +272,10 @@ xsai_add_rms_fusion_decision_t xsai_match_add_rms_norm(
     inputs[1] = probe_inputs[1];
     inputs[2] = probe_inputs[2];
     *output = probe_output;
-    *params = probe_params;
-    *call = probe_call;
-    call->inputs = inputs;
-    call->outputs = output;
-    call->op_params = params;
+    *attributes = probe_attributes;
+    *operation = probe_operation;
+    operation->inputs = inputs;
+    operation->outputs = output;
+    operation->attributes = attributes;
     return XSAI_FUSION_ACCEPT;
 }

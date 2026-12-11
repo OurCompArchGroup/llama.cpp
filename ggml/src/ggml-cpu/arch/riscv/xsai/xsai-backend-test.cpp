@@ -263,7 +263,7 @@ static void test_q8_work_and_compute() {
         return;
     }
     expect(xsai_plan_create_count() == before + 1, "q8 plan-create counted");
-    expect(xsai_plan_cached_op(&dst) == XSAI_OP_GEMM,
+    expect(xsai_plan_cached_kind(&dst) == XSAI_OPERATION_GEMM,
            "M = 1 activation uses the vector form");
     ggml_compute_params params = {};
     params.ith = 0;
@@ -305,7 +305,7 @@ static void test_q8_work_and_compute() {
     const uint64_t gemm_before = xsai_plan_create_count();
     expect(xsai_backend_work_size(1, &dst, gemm_bytes), "q8 gemm work_size creates a plan");
     expect(xsai_plan_create_count() == gemm_before + 1, "gemm plan-create counted");
-    expect(xsai_plan_cached_op(&dst) == XSAI_OP_GEMM,
+    expect(xsai_plan_cached_kind(&dst) == XSAI_OPERATION_GEMM,
            "M > 1 activation routes to GEMM");
     ggml_compute_params gemm_params = {};
     gemm_params.ith = 0;
@@ -374,7 +374,7 @@ static void test_bf16_work_and_compute() {
     }
     expect(xsai_plan_create_count() == created_before + 1, "bf16 plan-create counted");
     /* bf16 rides the general plan cache, not the q8 one. */
-    expect(xsai_plan_cached_op(&dst) == (xsai_op_type_t) -1, "bf16 plan is a general plan");
+    expect(xsai_plan_cached_kind(&dst) == (xsai_operation_kind_t) -1, "bf16 plan is a general plan");
     size_t again = 0;
     expect(xsai_backend_work_size(1, &dst, again), "second bf16 work_size hits");
     expect(xsai_plan_create_count() == created_before + 1, "second bf16 work_size does not create");
@@ -612,7 +612,7 @@ static void test_flash_attn_work_and_compute() {
         return;
     }
     expect(bytes > 0, "fa workspace is nonzero");
-    expect(xsai_plan_cached_op(&dst) == (xsai_op_type_t) -1, "fa plan is a general plan");
+    expect(xsai_plan_cached_kind(&dst) == (xsai_operation_kind_t) -1, "fa plan is a general plan");
     const uint64_t created = xsai_plan_create_count();
     size_t again = 0;
     expect(xsai_backend_work_size(1, &dst, again), "second fa work_size hits");

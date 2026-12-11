@@ -15,8 +15,6 @@
 #include "ggml-cpu/arch/riscv/ame/ame-flash-attn.h"
 #endif
 
-#include <xsai_blas.h>
-
 #include <algorithm>
 #include <atomic>
 #include <cinttypes>
@@ -220,9 +218,9 @@ bool partial_overlap(const void * lhs, size_t lhs_n, const void * rhs, size_t rh
     return lhs != rhs || lhs_n != rhs_n;
 }
 
-void bind_f32_1d(xsai_tensor_view_t * slot, void * data, int64_t * shape, int64_t n) {
+void bind_f32_1d(xsai_tensor_t * slot, void * data, int64_t * shape, int64_t n) {
     *shape = n;
-    *slot = xsai_tensor_view_t{};
+    *slot = xsai_tensor_t{};
     slot->data = data;
     slot->device = {XSAI_DEVICE_CPU, 0};
     slot->ndim = 1;
@@ -234,7 +232,7 @@ void bind_f32_1d(xsai_tensor_view_t * slot, void * data, int64_t * shape, int64_
  * Axis 0 is the element-contiguous head dimension; the other axes keep the
  * tensor's byte strides scaled to elements, so a permuted q view or a KV
  * cache row slice is passed through without a copy. */
-void bind_fa_4d(xsai_tensor_view_t * slot, int64_t * shape, int64_t * strides,
+void bind_fa_4d(xsai_tensor_t * slot, int64_t * shape, int64_t * strides,
                 const ggml_tensor * tensor, size_t element_size, void * data) {
     shape[0] = tensor->ne[3];
     shape[1] = tensor->ne[2];
@@ -247,7 +245,7 @@ void bind_fa_4d(xsai_tensor_view_t * slot, int64_t * shape, int64_t * strides,
     const xsai_dtype_t dtype = element_size == sizeof(float)
         ? xsai_dtype_t{XSAI_DTYPE_CODE_FLOAT, 32, 1}
         : xsai_dtype_t{XSAI_DTYPE_CODE_FLOAT, 16, 1};
-    *slot = xsai_tensor_view_t{};
+    *slot = xsai_tensor_t{};
     slot->data = data;
     slot->device = {XSAI_DEVICE_CPU, 0};
     slot->ndim = 4;
@@ -261,7 +259,7 @@ void bind_fa_4d(xsai_tensor_view_t * slot, int64_t * shape, int64_t * strides,
  * view reads ggml axes {3, 1, 2, 0} instead of {3, 2, 1, 0}. The memory
  * layout stays [B][N][H][D]; the explicit strides make the library write
  * each query row straight into the ggml result. */
-void bind_fa_out_4d(xsai_tensor_view_t * slot, int64_t * shape, int64_t * strides,
+void bind_fa_out_4d(xsai_tensor_t * slot, int64_t * shape, int64_t * strides,
                     const ggml_tensor * tensor, size_t element_size, void * data) {
     shape[0] = tensor->ne[3];
     shape[1] = tensor->ne[1];
@@ -271,7 +269,7 @@ void bind_fa_out_4d(xsai_tensor_view_t * slot, int64_t * shape, int64_t * stride
     strides[1] = (int64_t) (tensor->nb[1] / element_size);
     strides[2] = (int64_t) (tensor->nb[2] / element_size);
     strides[3] = 1;
-    *slot = xsai_tensor_view_t{};
+    *slot = xsai_tensor_t{};
     slot->data = data;
     slot->device = {XSAI_DEVICE_CPU, 0};
     slot->ndim = 4;
@@ -475,7 +473,7 @@ bool fa_plan_op(const ggml_tensor * op, float * scale, float * max_bias,
                 return false;
             }
         }
-        out_flags |= XSAI_ATTENTION_FLAG_HAS_MASK;
+        out_flags |= XSAI_ATTENTION_HAS_MASK;
     }
     if (sinks != nullptr) {
         if (sinks->type != GGML_TYPE_F32 || sinks->nb[0] != f32 ||
@@ -483,7 +481,7 @@ bool fa_plan_op(const ggml_tensor * op, float * scale, float * max_bias,
             sinks->ne[3] != 1) {
             return false;
         }
-        out_flags |= XSAI_ATTENTION_FLAG_HAS_SINKS;
+        out_flags |= XSAI_ATTENTION_HAS_SINKS;
     }
     float scale_value = 0.0f;
     float bias_value = 0.0f;
@@ -520,12 +518,12 @@ bool q8_key_build(const ggml_tensor * op, uint64_t generation, xsai_q8_key * key
     const ggml_tensor * weight = op->src[0];
     const ggml_tensor * activation = op->src[1];
     xsai_backend_q8_refresh(weight, generation);
-    const xsai_weight_plan_t * prepared = xsai_weight_plan(weight);
+    const xsai_prepared_weight_t * prepared = xsai_weight_prepared(weight);
     if (prepared == nullptr) {
         return false;
     }
     *key = xsai_q8_key{};
-    key->op = XSAI_OP_GEMM;
+    key->kind = XSAI_OPERATION_GEMM;
     key->m = activation->ne[1];
     key->k = weight->ne[0];
     key->n = weight->ne[1];
@@ -536,22 +534,22 @@ bool q8_key_build(const ggml_tensor * op, uint64_t generation, xsai_q8_key * key
     return xsai_q8_key_seal(key);
 }
 
-xsai_op_type_t element_op(enum ggml_op op) {
+xsai_operation_kind_t element_op(enum ggml_op op) {
     switch (op) {
-        case GGML_OP_ADD: return XSAI_OP_ADD;
-        case GGML_OP_MUL: return XSAI_OP_MUL;
-        case GGML_OP_DIV: return XSAI_OP_DIV;
+        case GGML_OP_ADD: return XSAI_OPERATION_ADD;
+        case GGML_OP_MUL: return XSAI_OPERATION_MUL;
+        case GGML_OP_DIV: return XSAI_OPERATION_DIV;
         default: return -1;
     }
 }
 
-xsai_op_type_t unary_xsai_op(const ggml_tensor * op) {
+xsai_operation_kind_t unary_xsai_op(const ggml_tensor * op) {
     const int kind = ((const int32_t *) op->op_params)[0];
     if (kind == GGML_UNARY_OP_SILU) {
-        return XSAI_OP_SILU;
+        return XSAI_OPERATION_SILU;
     }
     if (kind == GGML_UNARY_OP_NEG) {
-        return XSAI_OP_NEG;
+        return XSAI_OPERATION_NEG;
     }
     return -1;
 }
@@ -577,11 +575,11 @@ bool element_eligible(const ggml_tensor * op, int64_t * n_out) {
     return true;
 }
 
-bool unary_eligible(const ggml_tensor * op, xsai_op_type_t * xsai_op, int64_t * n_out) {
+bool unary_eligible(const ggml_tensor * op, xsai_operation_kind_t * xsai_op, int64_t * n_out) {
     if (op->op != GGML_OP_UNARY || op->src[0] == nullptr) {
         return false;
     }
-    const xsai_op_type_t mapped = unary_xsai_op(op);
+    const xsai_operation_kind_t mapped = unary_xsai_op(op);
     if (mapped < 0 || !dense_f32(op) || !dense_f32(op->src[0]) || !same_ne(op, op->src[0])) {
         return false;
     }
@@ -626,19 +624,19 @@ bool softmax_eligible(const ggml_tensor * op, float * scale_out, int64_t * rows_
 struct BuiltCall {
     uint64_t key = 0; /* template call fingerprint */
     bool ok = false;
-    xsai_op_call_t call = {};
-    xsai_tensor_view_t inputs[5] = {};
-    xsai_tensor_view_t output = {};
+    xsai_operation_t operation = {};
+    xsai_tensor_t inputs[5] = {};
+    xsai_tensor_t output = {};
     int64_t shapes[4] = {};
-    xsai_softmax_params_t softmax = {};
-    xsai_fused_add_rms_norm_params_t fused = {};
+    xsai_softmax_attributes_t softmax = {};
+    xsai_fused_add_rms_norm_attributes_t fused = {};
     /* FLASH_ATTN_EXT: Q, K, V, [mask], [sinks] as DLPack [B, H, N, D] views
      * (sinks stay 1-D), plus the [B, H, N, D] output view. */
     int64_t fa_shapes[5][4] = {};
     int64_t fa_strides[5][4] = {};
     int64_t fa_out_shape[4] = {};
     int64_t fa_out_strides[4] = {};
-    xsai_attention_params_t attention = {};
+    xsai_attention_attributes_t attention = {};
     /* MUL_MAT with a bf16 weight: A [M, K] and C [M, N] fp32 dense, B [K, N]
      * bf16 column-major over the ggml [N, K] row-major weight. */
     int64_t bf16_a_shape[2] = {};
@@ -647,7 +645,7 @@ struct BuiltCall {
     int64_t bf16_a_strides[2] = {};
     int64_t bf16_b_strides[2] = {};
     int64_t bf16_c_strides[2] = {};
-    xsai_gemm_params_t gemm = {};
+    xsai_gemm_attributes_t gemm = {};
 };
 
 bool build_element_call(const ggml_tensor * op, bool with_data, BuiltCall * built) {
@@ -658,36 +656,36 @@ bool build_element_call(const ggml_tensor * op, bool with_data, BuiltCall * buil
     bind_f32_1d(&built->inputs[0], with_data ? op->src[0]->data : nullptr, &built->shapes[0], n);
     bind_f32_1d(&built->inputs[1], with_data ? op->src[1]->data : nullptr, &built->shapes[1], n);
     bind_f32_1d(&built->output, with_data ? op->data : nullptr, &built->shapes[2], n);
-    built->call = {};
-    built->call.struct_size = sizeof(built->call);
-    built->call.abi_version = XSAI_BLAS_ABI_VERSION;
-    built->call.op = element_op(op->op);
-    built->call.input_count = 2;
-    built->call.inputs = built->inputs;
-    built->call.output_count = 1;
-    built->call.outputs = &built->output;
-    built->key = xsai_op_call_fingerprint(&built->call);
+    built->operation = {};
+    built->operation.struct_size = sizeof(built->operation);
+    built->operation.abi_version = XSAI_BLAS_ABI_VERSION;
+    built->operation.kind = element_op(op->op);
+    built->operation.input_count = 2;
+    built->operation.inputs = built->inputs;
+    built->operation.output_count = 1;
+    built->operation.outputs = &built->output;
+    built->key = xsai_operation_fingerprint(&built->operation);
     built->ok = built->key != 0;
     return built->ok;
 }
 
 bool build_unary_call(const ggml_tensor * op, bool with_data, BuiltCall * built) {
-    xsai_op_type_t xsai_op = -1;
+    xsai_operation_kind_t xsai_op = -1;
     int64_t n = 0;
     if (!unary_eligible(op, &xsai_op, &n)) {
         return false;
     }
     bind_f32_1d(&built->inputs[0], with_data ? op->src[0]->data : nullptr, &built->shapes[0], n);
     bind_f32_1d(&built->output, with_data ? op->data : nullptr, &built->shapes[1], n);
-    built->call = {};
-    built->call.struct_size = sizeof(built->call);
-    built->call.abi_version = XSAI_BLAS_ABI_VERSION;
-    built->call.op = xsai_op;
-    built->call.input_count = 1;
-    built->call.inputs = built->inputs;
-    built->call.output_count = 1;
-    built->call.outputs = &built->output;
-    built->key = xsai_op_call_fingerprint(&built->call);
+    built->operation = {};
+    built->operation.struct_size = sizeof(built->operation);
+    built->operation.abi_version = XSAI_BLAS_ABI_VERSION;
+    built->operation.kind = xsai_op;
+    built->operation.input_count = 1;
+    built->operation.inputs = built->inputs;
+    built->operation.output_count = 1;
+    built->operation.outputs = &built->output;
+    built->key = xsai_operation_fingerprint(&built->operation);
     built->ok = built->key != 0;
     return built->ok;
 }
@@ -717,16 +715,16 @@ bool build_softmax_call(const ggml_tensor * op, bool with_data, BuiltCall * buil
     built->softmax.abi_version = XSAI_BLAS_ABI_VERSION;
     built->softmax.axis = 1;
     built->softmax.scale = scale;
-    built->call = {};
-    built->call.struct_size = sizeof(built->call);
-    built->call.abi_version = XSAI_BLAS_ABI_VERSION;
-    built->call.op = XSAI_OP_SOFTMAX;
-    built->call.input_count = 1;
-    built->call.inputs = built->inputs;
-    built->call.output_count = 1;
-    built->call.outputs = &built->output;
-    built->call.op_params = &built->softmax;
-    built->key = xsai_op_call_fingerprint(&built->call);
+    built->operation = {};
+    built->operation.struct_size = sizeof(built->operation);
+    built->operation.abi_version = XSAI_BLAS_ABI_VERSION;
+    built->operation.kind = XSAI_OPERATION_SOFTMAX;
+    built->operation.input_count = 1;
+    built->operation.inputs = built->inputs;
+    built->operation.output_count = 1;
+    built->operation.outputs = &built->output;
+    built->operation.attributes = &built->softmax;
+    built->key = xsai_operation_fingerprint(&built->operation);
     built->ok = built->key != 0;
     return built->ok;
 }
@@ -736,7 +734,7 @@ bool build_fused_call(const ggml_tensor * op, bool with_data, BuiltCall * built)
         return false;
     }
     const xsai_add_rms_fusion_decision_t decision = xsai_match_add_rms_norm(
-        g_graph, op, built->inputs, &built->output, &built->fused, &built->call);
+        g_graph, op, built->inputs, &built->output, &built->fused, &built->operation);
     if (decision != XSAI_FUSION_ACCEPT) {
         return false;
     }
@@ -746,7 +744,7 @@ bool build_fused_call(const ggml_tensor * op, bool with_data, BuiltCall * built)
         }
         built->output.data = nullptr;
     }
-    built->key = xsai_op_call_fingerprint(&built->call);
+    built->key = xsai_operation_fingerprint(&built->operation);
     built->ok = built->key != 0;
     return built->ok;
 }
@@ -803,16 +801,16 @@ bool build_bf16_call(const ggml_tensor * op, bool with_data, BuiltCall * built) 
     built->gemm.abi_version = XSAI_BLAS_ABI_VERSION;
     built->gemm.b_format = XSAI_QUANT_BF16;
 
-    built->call = {};
-    built->call.struct_size = sizeof(built->call);
-    built->call.abi_version = XSAI_BLAS_ABI_VERSION;
-    built->call.op = XSAI_OP_GEMM;
-    built->call.input_count = 2;
-    built->call.inputs = built->inputs;
-    built->call.output_count = 1;
-    built->call.outputs = &built->output;
-    built->call.op_params = &built->gemm;
-    built->key = xsai_op_call_fingerprint(&built->call);
+    built->operation = {};
+    built->operation.struct_size = sizeof(built->operation);
+    built->operation.abi_version = XSAI_BLAS_ABI_VERSION;
+    built->operation.kind = XSAI_OPERATION_GEMM;
+    built->operation.input_count = 2;
+    built->operation.inputs = built->inputs;
+    built->operation.output_count = 1;
+    built->operation.outputs = &built->output;
+    built->operation.attributes = &built->gemm;
+    built->key = xsai_operation_fingerprint(&built->operation);
     built->ok = built->key != 0;
     return built->ok;
 }
@@ -862,16 +860,16 @@ bool build_flash_attn_call(const ggml_tensor * op, bool with_data, BuiltCall * b
     built->attention.max_bias = max_bias;
     built->attention.flags = flags;
 
-    built->call = {};
-    built->call.struct_size = sizeof(built->call);
-    built->call.abi_version = XSAI_BLAS_ABI_VERSION;
-    built->call.op = XSAI_OP_ATTENTION;
-    built->call.input_count = count;
-    built->call.inputs = built->inputs;
-    built->call.output_count = 1;
-    built->call.outputs = &built->output;
-    built->call.op_params = &built->attention;
-    built->key = xsai_op_call_fingerprint(&built->call);
+    built->operation = {};
+    built->operation.struct_size = sizeof(built->operation);
+    built->operation.abi_version = XSAI_BLAS_ABI_VERSION;
+    built->operation.kind = XSAI_OPERATION_ATTENTION;
+    built->operation.input_count = count;
+    built->operation.inputs = built->inputs;
+    built->operation.output_count = 1;
+    built->operation.outputs = &built->output;
+    built->operation.attributes = &built->attention;
+    built->key = xsai_operation_fingerprint(&built->operation);
     built->ok = built->key != 0;
     return built->ok;
 }
@@ -898,13 +896,13 @@ bool build_general(const ggml_tensor * op, bool with_data, BuiltCall * built) {
     }
 }
 
-xsai_op_plan_t * general_plan(const ggml_tensor * op, const BuiltCall * built,
+xsai_executor_t * general_plan(const ggml_tensor * op, const BuiltCall * built,
                               bool create, xsai_status_t * status_out) {
     if (status_out != nullptr) {
         *status_out = XSAI_STATUS_SUCCESS;
     }
     if (create) {
-        return xsai_general_cache_get_or_create(op, built->key, &built->call, status_out);
+        return xsai_general_cache_get_or_create(op, built->key, &built->operation, status_out);
     }
     return xsai_general_cache_lookup(op, built->key);
 }
@@ -1084,7 +1082,7 @@ extern "C" void xsai_backend_q8_refresh(const struct ggml_tensor * tensor, uint6
     if (!q8_compact(tensor) || tensor->data == nullptr) {
         return;
     }
-    if (xsai_weight_plan(tensor) != nullptr &&
+    if (xsai_weight_prepared(tensor) != nullptr &&
         xsai_weight_generation(tensor) == generation) {
         return;
     }
@@ -1157,45 +1155,45 @@ bool xsai_backend_q8_work_size(const struct ggml_tensor * op, uint64_t weight_ge
         return false;
     }
     xsai_status_t status = XSAI_STATUS_SUCCESS;
-    xsai_op_plan_t * plan = xsai_q8_cache_get_or_create(op, &key, &status);
+    xsai_executor_t * plan = xsai_q8_cache_get_or_create(op, &key, &status);
     if (plan == nullptr) {
         if (!fallback_status(status)) {
             adapter_error("q8 plan_create", status);
         }
         return false;
     }
-    xsai_op_requirements_t requirements = {};
+    xsai_workspace_requirements_t requirements = {};
     requirements.struct_size = sizeof(requirements);
     requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    if (xsai_plan_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
+    if (xsai_executor_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
         return false;
     }
     /* ggml's compute buffer is not guaranteed to be 64-byte aligned. */
-    size = requirements.workspace_size;
-    if (requirements.workspace_size != 0) {
-        size += requirements.workspace_alignment;
+    size = requirements.size;
+    if (requirements.size != 0) {
+        size += requirements.alignment;
     }
     return true;
 }
 
-static bool align_workspace(const xsai_op_plan_t * plan, void * wdata, size_t wsize,
+static bool align_workspace(const xsai_executor_t * plan, void * wdata, size_t wsize,
                             void ** aligned_out, size_t * size_out) {
-    xsai_op_requirements_t requirements = {};
+    xsai_workspace_requirements_t requirements = {};
     requirements.struct_size = sizeof(requirements);
     requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    if (xsai_plan_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
+    if (xsai_executor_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
         return false;
     }
-    if (requirements.workspace_size == 0) {
+    if (requirements.size == 0) {
         *aligned_out = wdata;
         *size_out = wsize;
         return true;
     }
-    const size_t alignment = requirements.workspace_alignment == 0 ? 1 : requirements.workspace_alignment;
+    const size_t alignment = requirements.alignment == 0 ? 1 : requirements.alignment;
     const uintptr_t base = (uintptr_t) wdata;
     const uintptr_t aligned = alignment <= 1 ? base : (base + alignment - 1) & ~(uintptr_t) (alignment - 1);
     const size_t pad = (size_t) (aligned - base);
-    if (wdata == nullptr || pad > wsize || wsize - pad < requirements.workspace_size) {
+    if (wdata == nullptr || pad > wsize || wsize - pad < requirements.size) {
         return false;
     }
     *aligned_out = (void *) aligned;
@@ -1215,7 +1213,7 @@ bool xsai_backend_q8_compute(struct ggml_compute_params * params, struct ggml_te
         }
         return false;
     }
-    xsai_op_plan_t * plan = xsai_q8_cache_lookup(op, &key);
+    xsai_executor_t * plan = xsai_q8_cache_lookup(op, &key);
     if (plan == nullptr) {
         if (params->ith == 0) {
             count_route(op->op, false);
@@ -1265,22 +1263,22 @@ bool xsai_backend_work_size(int n_threads, const struct ggml_tensor * op, size_t
         return false;
     }
     xsai_status_t status = XSAI_STATUS_SUCCESS;
-    xsai_op_plan_t * plan = general_plan(op, &built, true, &status);
+    xsai_executor_t * plan = general_plan(op, &built, true, &status);
     if (plan == nullptr) {
         if (!fallback_status(status)) {
             adapter_error("plan_create", status);
         }
         return false;
     }
-    xsai_op_requirements_t requirements = {};
+    xsai_workspace_requirements_t requirements = {};
     requirements.struct_size = sizeof(requirements);
     requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    if (xsai_plan_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
+    if (xsai_executor_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
         return false;
     }
-    size = requirements.workspace_size;
-    if (requirements.workspace_size != 0) {
-        size += requirements.workspace_alignment;
+    size = requirements.size;
+    if (requirements.size != 0) {
+        size += requirements.alignment;
     }
     if (op->op == GGML_OP_SOFT_MAX) {
         const size_t cpu_scratch = sizeof(float) * (size_t) op->ne[0] * (size_t) std::max(n_threads, 1);
@@ -1334,7 +1332,7 @@ bool xsai_backend_compute(struct ggml_compute_params * params, struct ggml_tenso
         }
         return false;
     }
-    xsai_op_plan_t * plan = general_plan(op, &built, false, nullptr);
+    xsai_executor_t * plan = general_plan(op, &built, false, nullptr);
     if (plan == nullptr) {
         if (params->ith == 0) {
             count_route(op->op, false);
@@ -1350,9 +1348,8 @@ bool xsai_backend_compute(struct ggml_compute_params * params, struct ggml_tenso
         count_route(op->op, false);
         return false;
     }
-    built.call.workspace = workspace;
-    built.call.workspace_size = workspace_size;
-    const xsai_status_t status = xsai_general_cache_execute(plan, &built.call);
+    const xsai_status_t status = xsai_general_cache_execute(
+        plan, &built.operation, workspace, workspace_size);
     if (status != XSAI_STATUS_SUCCESS) {
         adapter_error("execute", status);
     }
