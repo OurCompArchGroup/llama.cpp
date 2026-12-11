@@ -14,6 +14,9 @@
 #ifdef GGML_XSAI_ALLOC
 #    include "xsai_alloc.h"
 #endif
+#ifdef GGML_XSAI_BACKEND
+#    include "xsai-backend.h"
+#endif
 
 #include <cinttypes>
 #include <cstdio>
@@ -152,20 +155,79 @@ static bool layer_hash_cb(struct ggml_tensor * t, bool ask, void * /*user_data*/
 
 static void print_usage(const char * prog) {
     fprintf(stderr,
-        "\nUsage: %s -m model.gguf [-n n_predict] [prompt]\n\n",
+        "\nUsage: %s -m model.gguf [-n n_predict] [prompt]\n"
+        "       %s --diagnose\n\n",
+        prog,
         prog);
+}
+
+static void print_xsai_features(uint64_t features) {
+    struct feature_name {
+        uint64_t bit;
+        const char * name;
+    };
+    static constexpr feature_name names[] = {
+        { XSAI_BACKEND_FEATURE_Q8, "q8" },
+        { XSAI_BACKEND_FEATURE_BF16, "bf16" },
+        { XSAI_BACKEND_FEATURE_FLASH_ATTENTION, "flash-attention" },
+        { XSAI_BACKEND_FEATURE_FLASH_VALIDATE, "flash-validate" },
+        { XSAI_BACKEND_FEATURE_OBSERVE, "observe" },
+    };
+
+    bool first = true;
+    for (const auto & feature : names) {
+        if ((features & feature.bit) == 0) {
+            continue;
+        }
+        fprintf(stderr, "%s%s", first ? "" : ",", feature.name);
+        first = false;
+    }
+    if (first) {
+        fprintf(stderr, "none");
+    }
+}
+
+static void print_diagnose(const char * prog) {
+    ggml_backend_load_all();
+
+    fprintf(stderr, "XSAI runtime diagnostics\n");
+    fprintf(stderr, "  executable : %s\n", prog);
+    fprintf(stderr, "  runtime    : %s\n", llama_print_system_info());
+    fprintf(stderr, "  devices    :\n");
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        fprintf(stderr, "    [%zu] %s (%s)\n", i,
+                ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+    }
+#ifdef GGML_XSAI_BACKEND
+    xsai_backend_config_t config = {};
+    if (!xsai_backend_config_get(&config)) {
+        fprintf(stderr, "  xsai config: unavailable\n");
+        return;
+    }
+    fprintf(stderr, "  xsai config: abi=%u initialized=%s features=",
+            config.abi_version,
+            xsai_backend_config_is_initialized() ? "yes" : "no-pending-default");
+    print_xsai_features(config.enabled_features);
+    fprintf(stderr, "\n");
+#else
+    fprintf(stderr, "  xsai config: not built\n");
+#endif
 }
 
 int main(int argc, char ** argv) {
     std::string model_path;
     std::string prompt    = "Hello my name is";
     int         n_predict = 32;
+    bool        diagnose  = false;
 
     // ---- argument parsing ----
     {
         int i = 1;
         for (; i < argc; i++) {
-            if (strcmp(argv[i], "-m") == 0) {
+            if (strcmp(argv[i], "--diagnose") == 0) {
+                diagnose = true;
+            } else if (strcmp(argv[i], "-m") == 0) {
                 if (i + 1 < argc) { model_path = argv[++i]; }
                 else              { print_usage(argv[0]); return 1; }
             } else if (strcmp(argv[i], "-n") == 0) {
@@ -176,6 +238,10 @@ int main(int argc, char ** argv) {
             } else {
                 break; // remainder is the prompt
             }
+        }
+        if (diagnose) {
+            print_diagnose(argv[0]);
+            return 0;
         }
         if (model_path.empty()) { print_usage(argv[0]); return 1; }
         if (i < argc) {

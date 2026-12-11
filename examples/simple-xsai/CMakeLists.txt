@@ -10,3 +10,12 @@ if (GGML_XSAI_ALLOC)
         ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/ggml-cpu
     )
 endif()
+if (GGML_XSAI_BACKEND)
+    target_compile_definitions(${TARGET} PRIVATE GGML_XSAI_BACKEND=1)
+    target_include_directories(${TARGET} PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/../../ggml/src/ggml-cpu/arch/riscv/xsai
+    )
+endif()
+if (BUILD_TESTING)
+    add_test(NAME llama-simple-xsai-diagnose COMMAND ${TARGET} --diagnose)
+endif()

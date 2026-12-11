@@ -477,7 +477,8 @@ if (GGML_XSAI_BACKEND AND GGML_XSAI_BACKEND_TESTS AND NOT GGML_SYSTEM_ARCH STREQ
             "${XSAI_BLAS_HOME}/src")
         target_compile_definitions(${name} PRIVATE
             GGML_USE_XSAI_BLAS
-            XSAI_BLAS_TEST_API=1)
+            XSAI_BLAS_TEST_API=1
+            XSAI_BACKEND_TEST_API=1)
         target_compile_options(${name} PRIVATE -ffunction-sections -fdata-sections)
         target_link_options(${name} PRIVATE -Wl,--gc-sections)
         target_link_libraries(${name} PRIVATE "${XSAI_BLAS_LIBRARY}")
@@ -500,6 +501,10 @@ if (GGML_XSAI_BACKEND AND GGML_XSAI_BACKEND_TESTS AND NOT GGML_SYSTEM_ARCH STREQ
     ggml_add_xsai_test(xsai-config-test
         "${GGML_XSAI_TEST_DIR}/xsai-backend-config.cpp"
         "${GGML_XSAI_TEST_DIR}/xsai-observe.cpp")
+    add_test(NAME xsai-config-no-getenv
+        COMMAND "${CMAKE_COMMAND}"
+            "-DXSAI_SOURCE_DIR=${GGML_XSAI_TEST_DIR}"
+            -P "${GGML_XSAI_TEST_DIR}/xsai-config-audit.cmake")
     ggml_add_xsai_test(xsai-backend-test
         "${GGML_XSAI_TEST_DIR}/xsai-backend.cpp"
         "${GGML_XSAI_TEST_DIR}/xsai-backend-config.cpp"

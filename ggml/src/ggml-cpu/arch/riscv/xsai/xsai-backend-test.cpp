@@ -23,6 +23,10 @@ static void expect(bool cond, const char * name) {
     }
 }
 
+static void reset_config() {
+    xsai_backend_config_reset_for_test();
+}
+
 static void fill_f32(ggml_tensor * tensor, int64_t n0, int64_t n1, void * data) {
     std::memset(tensor, 0, sizeof(*tensor));
     tensor->type = GGML_TYPE_F32;
@@ -38,6 +42,7 @@ static void fill_f32(ggml_tensor * tensor, int64_t n0, int64_t n1, void * data) 
 }
 
 static void test_backend_config() {
+    reset_config();
     xsai_backend_config_t config = {};
     xsai_backend_config_default(&config);
     expect(config.struct_size == sizeof(config), "backend config default has current size");
@@ -55,20 +60,24 @@ static void test_backend_config() {
            "backend config default disables observation");
 
     config.enabled_features = XSAI_BACKEND_FEATURE_Q8 | XSAI_BACKEND_FEATURE_OBSERVE;
-    expect(xsai_backend_config_set(&config), "backend config accepts supported features");
+    expect(xsai_backend_config_set(&config) == XSAI_BACKEND_CONFIG_OK,
+           "backend config accepts supported features");
     expect(xsai_observe_enabled() == 1, "backend config enables explicit observation");
 
     xsai_backend_config_t actual = {};
-    xsai_backend_config_get(&actual);
+    expect(xsai_backend_config_get(&actual), "backend config get succeeds");
     expect(actual.enabled_features == config.enabled_features,
            "backend config get returns initialized features");
 
     xsai_backend_config_t invalid = config;
+    reset_config();
     invalid.abi_version += 1;
-    expect(!xsai_backend_config_set(&invalid), "backend config rejects an incompatible ABI");
+    expect(xsai_backend_config_set(&invalid) == XSAI_BACKEND_CONFIG_UNSUPPORTED_ABI,
+           "backend config rejects an incompatible ABI");
     invalid = config;
     invalid.enabled_features |= UINT64_C(1) << 63;
-    expect(!xsai_backend_config_set(&invalid), "backend config rejects unknown features");
+    expect(xsai_backend_config_set(&invalid) == XSAI_BACKEND_CONFIG_UNSUPPORTED_FEATURES,
+           "backend config rejects unknown features");
 
     ggml_tensor lhs;
     ggml_tensor rhs;
@@ -84,22 +93,28 @@ static void test_backend_config() {
     dst.src[1] = &rhs;
 
     config.enabled_features = 0;
-    expect(xsai_backend_config_set(&config), "backend config accepts disabled routing");
+    reset_config();
+    expect(xsai_backend_config_set(&config) == XSAI_BACKEND_CONFIG_OK,
+           "backend config accepts disabled routing");
     size_t bytes = 123;
     expect(!xsai_backend_work_size(1, &dst, bytes),
            "backend config with no route features declines the graph");
     expect(bytes == 123, "disabled routing leaves caller state untouched");
 
     xsai_backend_config_default(&config);
-    expect(xsai_backend_config_set(&config), "backend config restores defaults");
+    reset_config();
+    expect(xsai_backend_config_set(&config) == XSAI_BACKEND_CONFIG_OK,
+           "backend config restores defaults");
     expect(xsai_observe_enabled() == 0, "backend config default disables observation");
 }
 
 static void test_add_reuses_plan() {
+    reset_config();
     xsai_backend_config_t config = {};
     xsai_backend_config_default(&config);
     config.enabled_features |= XSAI_BACKEND_FEATURE_OBSERVE;
-    expect(xsai_backend_config_set(&config), "add test enables observation");
+    expect(xsai_backend_config_set(&config) == XSAI_BACKEND_CONFIG_OK,
+           "add test enables observation");
 
     ggml_tensor lhs;
     ggml_tensor rhs;
@@ -151,6 +166,7 @@ static void test_add_reuses_plan() {
 }
 
 static void test_fallback_does_not_write() {
+    reset_config();
     ggml_tensor src;
     ggml_tensor dst;
     float src_data[2] = {1.f, 2.f};
@@ -182,6 +198,7 @@ static void test_fallback_does_not_write() {
 }
 
 static void test_q8_work_and_compute() {
+    reset_config();
     ggml_tensor weight;
     ggml_tensor activation;
     ggml_tensor dst;
@@ -308,6 +325,7 @@ static void test_q8_work_and_compute() {
 }
 
 static void test_bf16_work_and_compute() {
+    reset_config();
     constexpr int64_t K = 32;
     constexpr int64_t N = 128;
     constexpr int64_t M = 64;
@@ -528,6 +546,7 @@ static void set_fa_params(ggml_tensor * op, float scale, float max_bias,
 }
 
 static void test_flash_attn_work_and_compute() {
+    reset_config();
     constexpr int64_t Bq = 2, Hq = 4, Nq = 2, DK = 2;
     constexpr int64_t Bkv = 2, Hkv = 2, Nkv = 2, DV = 2;
 
@@ -723,6 +742,7 @@ static void test_flash_attn_work_and_compute() {
 }
 
 static void test_placement_probe() {
+    reset_config();
     ggml_backend_buffer_type dummy_buft = {};
     ggml_backend_buffer dummy = {};
     dummy.buft = &dummy_buft;
@@ -790,6 +810,7 @@ int main() {
     test_flash_attn_work_and_compute();
     test_placement_probe();
     xsai_plan_cache_clear();
+    reset_config();
     if (g_failures) {
         std::printf("xsai-backend-test failures=%d\n", g_failures);
         return 1;
