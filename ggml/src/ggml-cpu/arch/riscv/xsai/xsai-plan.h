@@ -10,7 +10,7 @@
 
 /*
  * Metadata-stable identity of one GEMM executor over a Q8_0-derived
- * I8_WHOLE_K prepared weight. The hash covers typed tensor metadata,
+ * INT8_PER_CHANNEL prepared weight. The hash covers typed tensor metadata,
  * attributes, dispatch options and prepared-weight identity, but never data
  * pointers or workspace.
  */
@@ -80,7 +80,7 @@ void xsai_plan_cache_clear(void);
 size_t xsai_plan_cache_live(void);
 
 /*
- * Q8_0 bytes -> I8_WHOLE_K prepared weight. Load-time conversion dequantizes
+ * Q8_0 bytes -> INT8_PER_CHANNEL prepared weight. Load-time conversion dequantizes
  * the fp16 block scales and int8 codes, then requantizes every row against its
  * own maximum into adapter-owned [N, K] int8 codes and [N] fp32 scales.
  */

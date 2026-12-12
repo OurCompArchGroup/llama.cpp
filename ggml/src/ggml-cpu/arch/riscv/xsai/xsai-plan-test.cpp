@@ -289,7 +289,7 @@ int main() {
     expect(xsai_q8_cache_execute(scale_plan, &scaled, &scale_bind) ==
                XSAI_STATUS_SUCCESS &&
                scale_out == 3.0f * 0.5f * (float) scale_k,
-           "whole-K requantization preserves the dequantized product");
+           "per-channel requantization preserves the dequantized product");
 
     const size_t live_before = xsai_plan_cache_live();
     const void * keep[] = {&other_op};

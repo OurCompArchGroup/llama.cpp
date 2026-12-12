@@ -241,7 +241,7 @@ void xsai_q8_call_init(const xsai_q8_key * key, const xsai_q8_bind * bind,
 
     parts->attributes.struct_size = sizeof(parts->attributes);
     parts->attributes.abi_version = XSAI_BLAS_ABI_VERSION;
-    parts->attributes.b_format = XSAI_QUANT_I8_WHOLE_K;
+    parts->attributes.b_format = XSAI_QUANT_INT8_PER_CHANNEL;
 
     parts->operation = {};
     parts->operation.struct_size = sizeof(parts->operation);
@@ -711,9 +711,9 @@ xsai_status_t xsai_weight_refresh_q8(
 
     /*
      * Q8_0 packs one fp16 scale and 32 int8 quants per 34-byte block. The
-     * target I8_WHOLE_K layout keeps one int8 code per weight and one fp32
-     * scale per output column over the whole K, so each row is dequantized
-     * and requantized against its own row maximum. The AME whole-K tile then
+     * target INT8_PER_CHANNEL layout keeps one int8 code per weight and one
+     * fp32 scale per output channel, so each weight row is dequantized and
+     * requantized against its own maximum. The AME full-K tile then
      * accumulates the full K extent before a single rescale.
      */
     auto * payload = static_cast<int8_t *>(std::malloc(payload_bytes));
@@ -806,7 +806,7 @@ xsai_status_t xsai_weight_refresh_q8(
     source.abi_version = XSAI_BLAS_ABI_VERSION;
     source.payload = &payload_tensor;
     source.scale = &scale_tensor;
-    source.format = XSAI_QUANT_I8_WHOLE_K;
+    source.format = XSAI_QUANT_INT8_PER_CHANNEL;
     source.generation = generation;
     source.native_capabilities = XSAI_CAP_AME;
 
