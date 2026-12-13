@@ -1,5 +1,6 @@
 #pragma once
 
+#include <xsai/executor.hpp>
 #include <xsai/dispatch.h>
 #include <xsai/operations.h>
 #include <xsai/types.h>
@@ -50,13 +51,13 @@ bool xsai_q8_key_seal(xsai_q8_key * key);
 void xsai_q8_call_init(const xsai_q8_key * key, const xsai_q8_bind * bind,
                        xsai_q8_call * parts);
 
-xsai_executor_t * xsai_q8_cache_get_or_create(
+xsai::Executor * xsai_q8_cache_get_or_create(
     const void * op, const xsai_q8_key * key,
     xsai_status_t * status_out = nullptr);
-xsai_executor_t * xsai_q8_cache_lookup(
+xsai::Executor * xsai_q8_cache_lookup(
     const void * op, const xsai_q8_key * key);
 xsai_status_t xsai_q8_cache_execute(
-    xsai_executor_t * executor, const xsai_q8_key * key,
+    xsai::Executor * executor, const xsai_q8_key * key,
     const xsai_q8_bind * bind);
 
 /* Operation kind cached for op, or -1. Diagnostic and test hook. */
@@ -104,9 +105,9 @@ void xsai_plan_cache_retain(const void * const * ops, size_t count);
 #endif
 
 /* Same cache as the GEMM entries. The key is the typed metadata fingerprint. */
-xsai_executor_t * xsai_general_cache_get_or_create(
+xsai::Executor * xsai_general_cache_get_or_create(
     const void * op, uint64_t key, const xsai_operation_t * operation_template,
     xsai_status_t * status_out = nullptr);
-xsai_executor_t * xsai_general_cache_lookup(const void * op, uint64_t key);
+xsai::Executor * xsai_general_cache_lookup(const void * op, uint64_t key);
 xsai_status_t xsai_general_cache_execute(
-    xsai_executor_t * executor, const xsai_operation_t * operation);
+    xsai::Executor * executor, const xsai_operation_t * operation);

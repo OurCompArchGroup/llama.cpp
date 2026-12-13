@@ -187,10 +187,7 @@ bool implementation_available(const xsai_operation_t * operation) {
             return true;
         }
     }
-    xsai_executor_t * executor = nullptr;
-    const xsai_status_t status = xsai_executor_create(operation, &executor);
-    xsai_executor_destroy(executor);
-    if (status != XSAI_STATUS_SUCCESS) {
+    if (operation == nullptr || !xsai::Executor(*operation)) {
         return false;
     }
     std::lock_guard<std::mutex> lock(g_probe_mu);

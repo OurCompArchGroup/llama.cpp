@@ -60,7 +60,7 @@ int main() {
            "prepare succeeds while observation is off");
     xsai_q8_key key = make_key(XSAI_OPERATION_GEMM, 1, 1, 32, 1, &weight_tensor,
                                xsai_weight_prepared(&weight_tensor));
-    xsai_executor_t * quiet = xsai_q8_cache_get_or_create(&op, &key);
+    xsai::Executor * quiet = xsai_q8_cache_get_or_create(&op, &key);
     expect(quiet != nullptr && xsai_executor_scratch_bytes() > 0,
            "executor owns scratch while observation is off");
     xsai_observe_export(&sample);
@@ -79,9 +79,9 @@ int main() {
            "prepare succeeds while observation is on");
     key = make_key(XSAI_OPERATION_GEMM, 1, 1, 32, 1, &weight_tensor,
                    xsai_weight_prepared(&weight_tensor));
-    xsai_executor_t * plan = xsai_q8_cache_get_or_create(&op, &key);
+    xsai::Executor * plan = xsai_q8_cache_get_or_create(&op, &key);
     expect(plan != nullptr, "executor creation succeeds");
-    xsai_executor_t * again = xsai_q8_cache_get_or_create(&op, &key);
+    xsai::Executor * again = xsai_q8_cache_get_or_create(&op, &key);
     expect(again == plan, "cache hit does not create another executor");
 
     float out = 0.0f;

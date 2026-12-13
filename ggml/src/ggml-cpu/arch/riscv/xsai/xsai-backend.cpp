@@ -895,7 +895,7 @@ bool build_general(const ggml_tensor * op, bool with_data, BuiltCall * built) {
     }
 }
 
-xsai_executor_t * general_plan(const ggml_tensor * op, const BuiltCall * built,
+xsai::Executor * general_plan(const ggml_tensor * op, const BuiltCall * built,
                               bool create, xsai_status_t * status_out) {
     if (status_out != nullptr) {
         *status_out = XSAI_STATUS_SUCCESS;
@@ -1154,7 +1154,7 @@ bool xsai_backend_q8_work_size(const struct ggml_tensor * op, uint64_t weight_ge
         return false;
     }
     xsai_status_t status = XSAI_STATUS_SUCCESS;
-    xsai_executor_t * plan = xsai_q8_cache_get_or_create(op, &key, &status);
+    xsai::Executor * plan = xsai_q8_cache_get_or_create(op, &key, &status);
     if (plan == nullptr) {
         if (!fallback_status(status)) {
             adapter_error("q8 plan_create", status);
@@ -1177,7 +1177,7 @@ bool xsai_backend_q8_compute(struct ggml_compute_params * params, struct ggml_te
         }
         return false;
     }
-    xsai_executor_t * plan = xsai_q8_cache_lookup(op, &key);
+    xsai::Executor * plan = xsai_q8_cache_lookup(op, &key);
     if (plan == nullptr) {
         if (params->ith == 0) {
             count_route(op->op, false);
@@ -1220,7 +1220,7 @@ bool xsai_backend_work_size(int n_threads, const struct ggml_tensor * op, size_t
         return false;
     }
     xsai_status_t status = XSAI_STATUS_SUCCESS;
-    xsai_executor_t * plan = general_plan(op, &built, true, &status);
+    xsai::Executor * plan = general_plan(op, &built, true, &status);
     if (plan == nullptr) {
         if (!fallback_status(status)) {
             adapter_error("plan_create", status);
@@ -1252,7 +1252,7 @@ bool xsai_backend_compute(struct ggml_compute_params * params, struct ggml_tenso
         }
         return false;
     }
-    xsai_executor_t * plan = general_plan(op, &built, false, nullptr);
+    xsai::Executor * plan = general_plan(op, &built, false, nullptr);
     if (plan == nullptr) {
         if (params->ith == 0) {
             count_route(op->op, false);

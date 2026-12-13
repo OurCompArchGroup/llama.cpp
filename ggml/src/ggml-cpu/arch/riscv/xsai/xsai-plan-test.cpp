@@ -78,7 +78,7 @@ int main() {
     expect(key.fingerprint != 0, "template call fingerprints");
     expect(xsai_q8_cache_get_or_create(&other_op, &key, nullptr) != nullptr,
            "first work_size creates a plan");
-    xsai_executor_t * plan = xsai_q8_cache_lookup(&other_op, &key);
+    xsai::Executor * plan = xsai_q8_cache_lookup(&other_op, &key);
     expect(plan != nullptr, "lookup finds the cached plan");
     expect(xsai_plan_cached_kind(&other_op) == XSAI_OPERATION_GEMM,
            "M > 1 caches a GEMM plan");
@@ -121,7 +121,7 @@ int main() {
         make_key(XSAI_OPERATION_GEMM, 1, n, k, 1, &weight_tensor, prepared);
     expect(vector.fingerprint != key.fingerprint,
            "vector and matrix keys differ");
-    xsai_executor_t * vector_plan =
+    xsai::Executor * vector_plan =
         xsai_q8_cache_get_or_create(&vector_tensor, &vector, nullptr);
     expect(vector_plan != nullptr, "M = 1 creates a plan");
     expect(xsai_plan_cached_kind(&vector_tensor) == XSAI_OPERATION_GEMM,
@@ -152,7 +152,7 @@ int main() {
     xsai_q8_key wide = make_key(XSAI_OPERATION_GEMM, m, n, wide_k, 1, &wide_tensor,
                                 xsai_weight_prepared(&wide_tensor));
     const uint64_t creates_before_wide = xsai_plan_create_count();
-    xsai_executor_t * wide_plan =
+    xsai::Executor * wide_plan =
         xsai_q8_cache_get_or_create(&vector_tensor, &wide, nullptr);
     expect(wide_plan != nullptr,
            "changing K creates a new plan");
@@ -172,7 +172,7 @@ int main() {
     xsai_q8_key life = make_key(XSAI_OPERATION_GEMM, m, n, k, 2, &weight_tensor,
                                 regenerated);
     const uint64_t creates_before_life = xsai_plan_create_count();
-    xsai_executor_t * life_plan =
+    xsai::Executor * life_plan =
         xsai_q8_cache_get_or_create(&other_op, &life, nullptr);
     expect(life_plan != nullptr &&
                xsai_plan_create_count() == creates_before_life + 1,
@@ -203,7 +203,7 @@ int main() {
     }
     xsai_q8_key scaled = make_key(XSAI_OPERATION_GEMM, 1, 1, scale_k, 1, &scale_tensor,
                                   xsai_weight_prepared(&scale_tensor));
-    xsai_executor_t * scale_plan =
+    xsai::Executor * scale_plan =
         xsai_q8_cache_get_or_create(&vector_tensor, &scaled, nullptr);
     expect(scale_plan != nullptr && xsai_executor_scratch_bytes() > 0,
            "scaled weight creates an executor with scratch");

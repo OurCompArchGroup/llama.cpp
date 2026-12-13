@@ -1,4 +1,5 @@
 #include "xsai-fusion.h"
+#include <xsai/executor.hpp>
 
 #include "ggml-impl.h"
 
@@ -96,16 +97,15 @@ int main() {
     expect(attributes.epsilon == 1.0e-5f, "eps is copied unchanged");
     expect(fx.add.op == add_op && fx.rms.op == rms_op, "graph ops are not rewritten");
 
-    xsai_executor_t * executor = nullptr;
-    expect(xsai_executor_create(&operation, &executor) == XSAI_STATUS_SUCCESS,
+    xsai::Executor executor(operation);
+    expect(executor.valid(),
            "accepted call has a fused implementation");
     fx.add.op = GGML_OP_NONE;
     float executed[4] = {9, 9, 9, 9};
     output.data = executed;
-    expect(xsai_executor_run(executor, &operation) == XSAI_STATUS_SUCCESS,
+    expect(executor.run(operation) == XSAI_STATUS_SUCCESS,
            "execute does not trace the previous add");
     expect(executed[0] != 9.0f, "fused execute wrote the output");
-    xsai_executor_destroy(executor);
     fx.add.op = add_op;
 
     make_fixture(&fx);

@@ -46,9 +46,12 @@ features do not change route selection.
 ## Executor and prepared-weight memory
 
 The XSAI ABI has no caller workspace query or execute-time workspace argument.
-Each cached `xsai_executor_t` owns its aligned scratch allocation, and each
-`xsai_prepared_weight_t` owns and prepares its native-weight arena. The llama
-adapter's graph workspace requirement is therefore always zero.
+Use matching xsai-blas headers and archive (tested with `7c6d6f7`). The
+adapter uses the C++17 `xsai::Executor` and `xsai::PreparedWeight` owners,
+not the older header-only facade. Cache retirement waits for in-flight calls
+before releasing the executor and its scratch. Prepared weights are released
+before the adapter frees their borrowed payload and scale buffers. The
+adapter's graph workspace requirement is zero.
 
 Executor scratch remains live while an executor remains in the graph-plan
 cache, even if a particular graph is not currently executing. The backend
