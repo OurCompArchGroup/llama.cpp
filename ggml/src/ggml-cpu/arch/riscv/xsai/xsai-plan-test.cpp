@@ -3,7 +3,6 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
-#include <vector>
 
 static int g_failures = 0;
 
@@ -42,30 +41,6 @@ static xsai_q8_key make_key(xsai_operation_kind_t op, int64_t m, int64_t n, int6
     key.prepared_weight = prepared;
     xsai_q8_key_seal(&key);
     return key;
-}
-
-static void * align_workspace(std::vector<unsigned char> & storage,
-                              size_t alignment) {
-    const size_t effective = alignment == 0 ? 1 : alignment;
-    return reinterpret_cast<void *>(
-        (reinterpret_cast<uintptr_t>(storage.data()) + effective - 1) &
-        ~(uintptr_t) (effective - 1));
-}
-
-static bool workspace_from_requirements(const xsai_executor_t * plan,
-                                        std::vector<unsigned char> & storage,
-                                        size_t & size) {
-    xsai_workspace_requirements_t requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    if (xsai_executor_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
-        return false;
-    }
-    const size_t alignment = requirements.alignment == 0
-        ? 1 : requirements.alignment;
-    storage.assign(requirements.size + alignment, 0);
-    size = requirements.size;
-    return true;
 }
 
 int main() {
@@ -108,22 +83,14 @@ int main() {
     expect(xsai_plan_cached_kind(&other_op) == XSAI_OPERATION_GEMM,
            "M > 1 caches a GEMM plan");
 
-    std::vector<unsigned char> storage;
-    size_t workspace_size = 0;
-    expect(workspace_from_requirements(plan, storage, workspace_size) &&
-               workspace_size > 0,
-           "dynamic I8 plan reports workspace");
-    xsai_workspace_requirements_t requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    xsai_executor_read_requirements(plan, &requirements);
-    void * aligned = align_workspace(storage, requirements.alignment);
+    expect(xsai_executor_scratch_bytes() > 0,
+           "executor owns dynamic I8 scratch");
 
     float out_a[m * n];
     float out_b[m * n];
     std::memset(out_a, 0, sizeof(out_a));
     std::memset(out_b, 0, sizeof(out_b));
-    xsai_q8_bind bind = {activation, out_a, aligned, workspace_size};
+    xsai_q8_bind bind = {activation, out_a};
     expect(xsai_q8_cache_execute(plan, &key, &bind) == XSAI_STATUS_SUCCESS,
            "first execute succeeds");
     /* amax=1 -> scale 1/127 and codes 127; weight code 1 scale 1; K=32. */
@@ -149,21 +116,6 @@ int main() {
     }
     expect(refreshed_ok, "refreshed output matches the first execute");
 
-    float sentinel[m * n];
-    for (float & value : sentinel) {
-        value = 7.0f;
-    }
-    bind.output = sentinel;
-    bind.workspace_size = 0;
-    expect(xsai_q8_cache_execute(plan, &key, &bind) ==
-               XSAI_STATUS_INSUFFICIENT_WORKSPACE,
-           "short workspace is rejected");
-    bool untouched = true;
-    for (float value : sentinel) {
-        untouched = untouched && value == 7.0f;
-    }
-    expect(untouched, "short workspace does not write output");
-
     /* M = 1 is the vector form through the same prepared weight. */
     xsai_q8_key vector =
         make_key(XSAI_OPERATION_GEMM, 1, n, k, 1, &weight_tensor, prepared);
@@ -174,21 +126,11 @@ int main() {
     expect(vector_plan != nullptr, "M = 1 creates a plan");
     expect(xsai_plan_cached_kind(&vector_tensor) == XSAI_OPERATION_GEMM,
            "M = 1 caches a GEMM plan");
-    std::vector<unsigned char> vector_storage;
-    size_t vector_workspace = 0;
-    expect(workspace_from_requirements(vector_plan, vector_storage,
-                                       vector_workspace),
-           "vector plan reports workspace");
-    requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    xsai_executor_read_requirements(vector_plan, &requirements);
-    void * vector_aligned = align_workspace(vector_storage,
-                                          requirements.alignment);
+    expect(xsai_executor_scratch_bytes() > 0,
+           "vector executor owns scratch");
     float vector_out[n];
     std::memset(vector_out, 0, sizeof(vector_out));
-    xsai_q8_bind vector_bind = {single_activation, vector_out, vector_aligned,
-                              vector_workspace};
+    xsai_q8_bind vector_bind = {single_activation, vector_out};
     expect(xsai_q8_cache_execute(vector_plan, &vector, &vector_bind) ==
                XSAI_STATUS_SUCCESS,
            "vector form executes over the prepared weight");
@@ -225,8 +167,8 @@ int main() {
     expect(xsai_destroy_order_ok(),
            "refresh destroys op plans before the weight plan");
     const xsai_prepared_weight_t * regenerated = xsai_weight_prepared(&weight_tensor);
-    expect(regenerated != nullptr && regenerated != prepared,
-           "refresh publishes a new prepared weight");
+    expect(regenerated != nullptr && xsai_prepared_weight_ready(regenerated),
+           "refresh publishes a ready prepared weight");
     xsai_q8_key life = make_key(XSAI_OPERATION_GEMM, m, n, k, 2, &weight_tensor,
                                 regenerated);
     const uint64_t creates_before_life = xsai_plan_create_count();
@@ -237,19 +179,11 @@ int main() {
            "the refreshed weight creates a new op plan");
     expect(xsai_q8_cache_lookup(&other_op, &key) == nullptr,
            "the old generation key no longer matches");
-    std::vector<unsigned char> life_storage;
-    size_t life_workspace = 0;
-    expect(workspace_from_requirements(life_plan, life_storage, life_workspace),
-           "refreshed plan reports workspace");
-    requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    xsai_executor_read_requirements(life_plan, &requirements);
-    void * life_aligned = align_workspace(life_storage,
-                                          requirements.alignment);
+    expect(xsai_executor_scratch_bytes() > 0,
+           "refreshed executor owns scratch");
     float life_out[m * n];
     std::memset(life_out, 0, sizeof(life_out));
-    xsai_q8_bind life_bind = {activation, life_out, life_aligned, life_workspace};
+    xsai_q8_bind life_bind = {activation, life_out};
     expect(xsai_q8_cache_execute(life_plan, &life, &life_bind) ==
                XSAI_STATUS_SUCCESS,
            "refreshed prepared weight executes");
@@ -271,21 +205,10 @@ int main() {
                                   xsai_weight_prepared(&scale_tensor));
     xsai_executor_t * scale_plan =
         xsai_q8_cache_get_or_create(&vector_tensor, &scaled, nullptr);
-    std::vector<unsigned char> scale_storage;
-    size_t scale_workspace = 0;
-    expect(scale_plan != nullptr &&
-               workspace_from_requirements(scale_plan, scale_storage,
-                                           scale_workspace),
-           "scaled weight creates a plan");
-    requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    xsai_executor_read_requirements(scale_plan, &requirements);
-    void * scale_aligned = align_workspace(scale_storage,
-                                           requirements.alignment);
+    expect(scale_plan != nullptr && xsai_executor_scratch_bytes() > 0,
+           "scaled weight creates an executor with scratch");
     float scale_out = 0.0f;
-    xsai_q8_bind scale_bind = {scale_activation, &scale_out, scale_aligned,
-                               scale_workspace};
+    xsai_q8_bind scale_bind = {scale_activation, &scale_out};
     expect(xsai_q8_cache_execute(scale_plan, &scaled, &scale_bind) ==
                XSAI_STATUS_SUCCESS &&
                scale_out == 3.0f * 0.5f * (float) scale_k,

@@ -135,7 +135,7 @@ static void test_add_reuses_plan() {
 
     size_t bytes = 99;
     expect(xsai_backend_work_size(1, &dst, bytes), "add work_size creates a plan");
-    expect(bytes == 0, "add workspace is empty");
+    expect(bytes == 0, "add uses executor-owned scratch");
     const uint64_t created = xsai_plan_create_count();
     const uint64_t misses = xsai_plan_key_miss_count();
     expect(created == 1 && misses == 1 && created == misses, "first add plan-create equals key miss");
@@ -263,26 +263,19 @@ static void test_q8_work_and_compute() {
         return;
     }
     expect(xsai_plan_create_count() == before + 1, "q8 plan-create counted");
+    expect(bytes == 0, "q8 work_size delegates scratch ownership");
     expect(xsai_plan_cached_kind(&dst) == XSAI_OPERATION_GEMM,
            "M = 1 activation uses the vector form");
     ggml_compute_params params = {};
     params.ith = 0;
     params.nth = 1;
-    params.wdata = nullptr;
-    params.wsize = bytes;
-    void * scratch = nullptr;
-    if (bytes) {
-        if (posix_memalign(&scratch, 64, bytes) != 0) {
-            scratch = nullptr;
-        }
-        params.wdata = scratch;
-    }
     expect(xsai_backend_compute(&params, &dst), "q8 compute executes");
     expect(out > 31.f && out < 33.f, "q8 compute is near the reference dot");
-    std::printf("q8 vector out=%g workspace=%zu prepared_bytes=%llu\n", out, bytes,
+    std::printf("q8 vector out=%g executor_scratch=%llu prepared_bytes=%llu\n", out,
+                (unsigned long long) xsai_executor_scratch_bytes(),
                 (unsigned long long) xsai_prepared_bytes());
-    expect(xsai_prepared_bytes() > 0, "q8 prepare owns arena bytes");
-    std::free(scratch);
+    expect(xsai_prepared_bytes() > 0, "q8 prepare owns converted bytes");
+    expect(xsai_executor_scratch_bytes() > 0, "q8 executor owns scratch");
 
     /* M = 2 reuses the same prepared weight through a GEMM plan. */
     float act2[2 * 32];
@@ -304,24 +297,16 @@ static void test_q8_work_and_compute() {
     size_t gemm_bytes = 0;
     const uint64_t gemm_before = xsai_plan_create_count();
     expect(xsai_backend_work_size(1, &dst, gemm_bytes), "q8 gemm work_size creates a plan");
+    expect(gemm_bytes == 0, "q8 gemm uses executor-owned scratch");
     expect(xsai_plan_create_count() == gemm_before + 1, "gemm plan-create counted");
     expect(xsai_plan_cached_kind(&dst) == XSAI_OPERATION_GEMM,
            "M > 1 activation routes to GEMM");
     ggml_compute_params gemm_params = {};
     gemm_params.ith = 0;
     gemm_params.nth = 1;
-    void * gemm_scratch = nullptr;
-    if (gemm_bytes) {
-        if (posix_memalign(&gemm_scratch, 64, gemm_bytes) != 0) {
-            gemm_scratch = nullptr;
-        }
-        gemm_params.wdata = gemm_scratch;
-    }
-    gemm_params.wsize = gemm_bytes;
     expect(xsai_backend_compute(&gemm_params, &dst), "q8 gemm compute executes");
     expect(out2[0] > 31.f && out2[0] < 33.f && out2[1] > 31.f && out2[1] < 33.f,
            "q8 gemm writes every row");
-    std::free(gemm_scratch);
 }
 
 static void test_bf16_work_and_compute() {
@@ -373,6 +358,7 @@ static void test_bf16_work_and_compute() {
         return;
     }
     expect(xsai_plan_create_count() == created_before + 1, "bf16 plan-create counted");
+    expect(bytes == 0, "bf16 work_size delegates scratch ownership");
     /* bf16 rides the general plan cache, not the q8 one. */
     expect(xsai_plan_cached_kind(&dst) == (xsai_operation_kind_t) -1, "bf16 plan is a general plan");
     size_t again = 0;
@@ -382,14 +368,6 @@ static void test_bf16_work_and_compute() {
     ggml_compute_params params = {};
     params.ith = 0;
     params.nth = 1;
-    void * scratch = nullptr;
-    if (bytes) {
-        if (posix_memalign(&scratch, 64, bytes) != 0) {
-            scratch = nullptr;
-        }
-        params.wdata = scratch;
-    }
-    params.wsize = bytes;
     const uint64_t executed_before = xsai_plan_execute_count();
     expect(xsai_backend_compute(&params, &dst), "bf16 compute executes");
     bool all_full = true;
@@ -402,7 +380,6 @@ static void test_bf16_work_and_compute() {
     expect(all_full, "bf16 compute wrote every row and column");
     expect(xsai_backend_compute(&params, &dst), "second bf16 compute reuses the plan");
     expect(xsai_plan_execute_count() == executed_before + 2, "two bf16 executes share one plan");
-    std::free(scratch);
 
     /* A node outside the handoff gates stays off the general plan path. The
      * library reference would accept these shapes, so a false here is the
@@ -611,24 +588,17 @@ static void test_flash_attn_work_and_compute() {
     if (!planned) {
         return;
     }
-    expect(bytes > 0, "fa workspace is nonzero");
+    expect(bytes == 0, "fa work_size delegates scratch ownership");
     expect(xsai_plan_cached_kind(&dst) == (xsai_operation_kind_t) -1, "fa plan is a general plan");
     const uint64_t created = xsai_plan_create_count();
     size_t again = 0;
     expect(xsai_backend_work_size(1, &dst, again), "second fa work_size hits");
-    expect(again == bytes, "fa workspace is stable across calls");
+    expect(again == 0, "fa uses executor-owned scratch");
     expect(xsai_plan_create_count() == created, "second fa work_size does not create");
 
-    void * scratch = nullptr;
-    if (posix_memalign(&scratch, 64, bytes) != 0) {
-        scratch = nullptr;
-    }
-    expect(scratch != nullptr, "fa workspace allocated");
     ggml_compute_params params = {};
     params.ith = 0;
     params.nth = 1;
-    params.wdata = scratch;
-    params.wsize = bytes;
 
     expect(xsai_backend_compute(&params, &dst), "fa compute executes");
     bool mapping_ok = true;
@@ -664,7 +634,7 @@ static void test_flash_attn_work_and_compute() {
     dst.src[3] = &mask;
     size_t mask_bytes = 0;
     expect(xsai_backend_work_size(1, &dst, mask_bytes), "fa mask work_size creates a plan");
-    expect(mask_bytes == bytes, "fa mask workspace matches the no-mask size");
+    expect(mask_bytes == 0, "fa mask uses executor-owned scratch");
     expect(xsai_backend_compute(&params, &dst), "fa mask compute executes");
     bool mask_ok = true;
     for (int64_t b = 0; b < Bq; ++b) {
@@ -690,7 +660,7 @@ static void test_flash_attn_work_and_compute() {
     dst.src[4] = &sinks;
     size_t sink_bytes = 0;
     expect(xsai_backend_work_size(1, &dst, sink_bytes), "fa sinks work_size creates a plan");
-    expect(sink_bytes == bytes, "fa sinks workspace matches the no-sink size");
+    expect(sink_bytes == 0, "fa sinks use executor-owned scratch");
     expect(xsai_backend_compute(&params, &dst), "fa sinks compute executes");
     bool sink_ok = true;
     for (int64_t b = 0; b < Bq; ++b) {
@@ -708,8 +678,6 @@ static void test_flash_attn_work_and_compute() {
     }
     expect(sink_ok, "fa sinks merge into the softmax denominator");
     dst.src[4] = nullptr;
-
-    std::free(scratch);
 
     /* Nodes outside the handoff subset decline and leave the output alone.
      * The library 4-D mode would also reject most of these, so a false here

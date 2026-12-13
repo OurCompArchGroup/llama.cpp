@@ -14,8 +14,7 @@
 enum {
     XSAI_OBS_PREPARE = 0,
     XSAI_OBS_PLAN_CREATE = 1,
-    XSAI_OBS_WORKSPACE = 2,
-    XSAI_OBS_EXECUTE = 3,
+    XSAI_OBS_EXECUTE = 2,
 };
 
 typedef struct xsai_observe_export {
@@ -23,8 +22,6 @@ typedef struct xsai_observe_export {
     uint64_t prepare_ns;
     uint64_t plan_create_count;
     uint64_t plan_create_ns;
-    uint64_t workspace_count;
-    uint64_t workspace_ns;
     uint64_t execute_count;
     uint64_t execute_ns;
     uint64_t kernel_count;

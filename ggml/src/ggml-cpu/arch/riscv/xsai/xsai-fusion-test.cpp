@@ -99,17 +99,10 @@ int main() {
     xsai_executor_t * executor = nullptr;
     expect(xsai_executor_create(&operation, &executor) == XSAI_STATUS_SUCCESS,
            "accepted call has a fused implementation");
-    xsai_workspace_requirements_t requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    expect(xsai_executor_workspace(executor, &requirements) == XSAI_STATUS_SUCCESS,
-           "fused executor reports workspace");
-    std::vector<unsigned char> workspace(requirements.size, 0);
     fx.add.op = GGML_OP_NONE;
     float executed[4] = {9, 9, 9, 9};
     output.data = executed;
-    expect(xsai_executor_run(executor, &operation, workspace.data(), workspace.size()) ==
-               XSAI_STATUS_SUCCESS,
+    expect(xsai_executor_run(executor, &operation) == XSAI_STATUS_SUCCESS,
            "execute does not trace the previous add");
     expect(executed[0] != 9.0f, "fused execute wrote the output");
     xsai_executor_destroy(executor);

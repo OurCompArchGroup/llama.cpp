@@ -43,6 +43,24 @@ initialize before concurrent graph execution.
 Disabling a routing bit leaves that op on its normal AME/CPU path. Diagnostics
 features do not change route selection.
 
+## Executor and prepared-weight memory
+
+The XSAI ABI has no caller workspace query or execute-time workspace argument.
+Each cached `xsai_executor_t` owns its aligned scratch allocation, and each
+`xsai_prepared_weight_t` owns and prepares its native-weight arena. The llama
+adapter's graph workspace requirement is therefore always zero.
+
+Executor scratch remains live while an executor remains in the graph-plan
+cache, even if a particular graph is not currently executing. The backend
+report exposes live executor count, retained scratch bytes, and scratch peak.
+Prepared bytes report the adapter-owned canonical Q8 payload/scale buffers;
+the library additionally owns native prepared-weight storage inside each
+opaque prepared-weight object.
+
+A theoretical short-case footprint is `620 * 148480 B = 87.8 MiB`, but this is
+not the accepted figure. Use the end-to-end backend report on the exact Qwen3
+Q8 workload to record actual live executors and bytes.
+
 ## Diagnose command
 
 `llama-simple-xsai --diagnose` prints build/runtime information, loaded backend

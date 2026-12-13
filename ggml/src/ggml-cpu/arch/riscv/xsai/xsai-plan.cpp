@@ -37,6 +37,7 @@ struct CacheEntry {
     xsai_q8_key key{};
     uint64_t general_key = 0;
     xsai_executor_t * executor = nullptr;
+    size_t scratch_bytes = 0;
     std::shared_ptr<std::atomic<int>> inflight = std::make_shared<std::atomic<int>>(0);
 };
 
@@ -51,10 +52,12 @@ uint64_t g_last_weight_seq = 0;
 uint64_t g_op_destroy_count = 0;
 uint64_t g_weight_destroy_count = 0;
 int g_order_violations = 0;
+uint64_t g_executor_live_count = 0;
+uint64_t g_executor_scratch_bytes = 0;
+uint64_t g_executor_scratch_peak_bytes = 0;
 
 struct WeightSlot {
     xsai_prepared_weight_t * prepared = nullptr;
-    void * arena = nullptr;
     size_t arena_bytes = 0;
     void * payload = nullptr;
     void * scale = nullptr;
@@ -64,6 +67,29 @@ struct WeightSlot {
 std::mutex g_weight_mu;
 std::unordered_map<const void *, WeightSlot> g_weights;
 uint64_t g_prepared_peak_bytes = 0;
+
+extern "C" size_t xsai_test_executor_arena_bytes(
+    const xsai_executor_t * executor) __attribute__((weak));
+
+size_t executor_scratch_bytes(const xsai_executor_t * executor) {
+    return xsai_test_executor_arena_bytes != nullptr && executor != nullptr
+        ? xsai_test_executor_arena_bytes(executor) : 0;
+}
+
+void note_executor_created_locked(size_t bytes) {
+    ++g_executor_live_count;
+    g_executor_scratch_bytes += bytes;
+    g_executor_scratch_peak_bytes =
+        std::max(g_executor_scratch_peak_bytes, g_executor_scratch_bytes);
+}
+
+void note_executor_destroyed_locked(size_t bytes) {
+    if (g_executor_live_count != 0) {
+        --g_executor_live_count;
+    }
+    g_executor_scratch_bytes =
+        bytes <= g_executor_scratch_bytes ? g_executor_scratch_bytes - bytes : 0;
+}
 
 bool key_equal(const xsai_q8_key & lhs, const xsai_q8_key & rhs) {
     return lhs.fingerprint == rhs.fingerprint && lhs.kind == rhs.kind &&
@@ -100,6 +126,7 @@ void wait_and_destroy(CacheEntry entry) {
     }
     std::unique_lock<std::mutex> lock(g_mu);
     g_cv.wait(lock, [&] { return entry.inflight->load() == 0; });
+    note_executor_destroyed_locked(entry.scratch_bytes);
     destroy_executor_locked(entry.executor);
 }
 
@@ -333,6 +360,8 @@ xsai_executor_t * xsai_q8_cache_get_or_create(const void * op,
         CacheEntry created;
         created.key = *key;
         created.executor = executor;
+        const size_t created_scratch = executor_scratch_bytes(executor);
+        created.scratch_bytes = created_scratch;
         created.inflight = std::make_shared<std::atomic<int>>(0);
         if (existing != g_cache.end()) {
             stale = std::move(existing->second);
@@ -341,6 +370,7 @@ xsai_executor_t * xsai_q8_cache_get_or_create(const void * op,
         } else {
             g_cache.emplace(op, std::move(created));
         }
+        note_executor_created_locked(created_scratch);
         ++g_create_count;
     }
     if (have_stale) {
@@ -387,8 +417,7 @@ xsai_status_t xsai_q8_cache_execute(xsai_executor_t * executor,
     xsai_status_t status = XSAI_STATUS_SUCCESS;
     {
         ObserveSpan span(XSAI_OBS_EXECUTE);
-        status = xsai_executor_run(executor, &parts.operation,
-                                   bind->workspace, bind->workspace_size);
+        status = xsai_executor_run(executor, &parts.operation);
     }
     if (status == XSAI_STATUS_SUCCESS) {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -463,6 +492,8 @@ xsai_executor_t * xsai_general_cache_get_or_create(
 
     CacheEntry created;
     created.executor = executor;
+    const size_t created_scratch = executor_scratch_bytes(executor);
+    created.scratch_bytes = created_scratch;
     created.inflight = std::make_shared<std::atomic<int>>(0);
     created.general = true;
     created.general_key = key;
@@ -478,6 +509,7 @@ xsai_executor_t * xsai_general_cache_get_or_create(
         } else {
             g_cache.emplace(op, std::move(created));
         }
+        note_executor_created_locked(created_scratch);
         ++g_create_count;
     }
     if (have_stale) {
@@ -500,8 +532,7 @@ xsai_executor_t * xsai_general_cache_lookup(const void * op, uint64_t key) {
 }
 
 xsai_status_t xsai_general_cache_execute(
-        xsai_executor_t * executor, const xsai_operation_t * operation,
-        void * workspace, size_t workspace_size) {
+        xsai_executor_t * executor, const xsai_operation_t * operation) {
     if (executor == nullptr || operation == nullptr) {
         return XSAI_STATUS_INVALID_ARGUMENT;
     }
@@ -522,7 +553,7 @@ xsai_status_t xsai_general_cache_execute(
     xsai_status_t status = XSAI_STATUS_SUCCESS;
     {
         ObserveSpan span(XSAI_OBS_EXECUTE);
-        status = xsai_executor_run(executor, operation, workspace, workspace_size);
+        status = xsai_executor_run(executor, operation);
     }
     if (status == XSAI_STATUS_SUCCESS) {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -531,13 +562,6 @@ xsai_status_t xsai_general_cache_execute(
     inflight->fetch_sub(1);
     g_cv.notify_all();
     return status;
-}
-
-xsai_status_t xsai_executor_read_requirements(
-    const xsai_executor_t * executor,
-    xsai_workspace_requirements_t * requirements) {
-    ObserveSpan span(XSAI_OBS_WORKSPACE);
-    return xsai_executor_workspace(executor, requirements);
 }
 
 uint64_t xsai_plan_create_count(void) {
@@ -574,12 +598,28 @@ uint64_t xsai_prepared_peak_bytes(void) {
     return g_prepared_peak_bytes;
 }
 
+uint64_t xsai_executor_scratch_bytes(void) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_executor_scratch_bytes;
+}
+
+uint64_t xsai_executor_scratch_peak_bytes(void) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_executor_scratch_peak_bytes;
+}
+
+uint64_t xsai_executor_live_count(void) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    return g_executor_live_count;
+}
+
 void xsai_plan_cache_reset_counts(void) {
     std::lock_guard<std::mutex> lock(g_mu);
     g_create_count = 0;
     g_hit_count = 0;
     g_key_miss_count = 0;
     g_execute_count = 0;
+    g_executor_scratch_peak_bytes = g_executor_scratch_bytes;
 }
 
 void xsai_plan_cache_clear(void) {
@@ -643,7 +683,6 @@ void destroy_weight_slot(const void * tensor, bool require_op) {
         xsai_prepared_weight_destroy(slot.prepared);
         note_weight_destroy(require_op);
     }
-    std::free(slot.arena);
     std::free(slot.payload);
     std::free(slot.scale);
 }
@@ -811,30 +850,13 @@ xsai_status_t xsai_weight_refresh_q8(
     source.native_capabilities = XSAI_CAP_AME;
 
     xsai_prepared_weight_t * prepared = nullptr;
-    xsai_status_t status = xsai_prepared_weight_create(&source, &prepared);
-    void * arena = nullptr;
-    size_t arena_bytes = 0;
-    if (status == XSAI_STATUS_SUCCESS) {
-        xsai_weight_workspace_t requirements{};
-        requirements.struct_size = sizeof(requirements);
-        requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-        status = xsai_prepared_weight_workspace(prepared, &requirements);
-        if (status == XSAI_STATUS_SUCCESS && requirements.size) {
-            const size_t alignment = requirements.alignment ? requirements.alignment : 1;
-            if (posix_memalign(&arena, alignment, requirements.size) != 0) {
-                arena = nullptr;
-                status = XSAI_STATUS_OUT_OF_MEMORY;
-            }
-        }
-        if (status == XSAI_STATUS_SUCCESS) {
-            arena_bytes = requirements.size;
-            ObserveSpan span(XSAI_OBS_PREPARE);
-            status = xsai_prepared_weight_prepare(prepared, arena, requirements.size);
-        }
+    xsai_status_t status = XSAI_STATUS_SUCCESS;
+    {
+        ObserveSpan span(XSAI_OBS_PREPARE);
+        status = xsai_prepared_weight_create(&source, &prepared);
     }
     if (status != XSAI_STATUS_SUCCESS) {
         xsai_prepared_weight_destroy(prepared);
-        std::free(arena);
         std::free(payload);
         std::free(scale);
         std::lock_guard<std::mutex> lock(g_mu);
@@ -847,8 +869,7 @@ xsai_status_t xsai_weight_refresh_q8(
         std::lock_guard<std::mutex> lock(g_weight_mu);
         WeightSlot slot;
         slot.prepared = prepared;
-        slot.arena = arena;
-        slot.arena_bytes = arena_bytes;
+        slot.arena_bytes = payload_bytes + scale_bytes;
         slot.payload = payload;
         slot.scale = scale;
         slot.generation = generation;

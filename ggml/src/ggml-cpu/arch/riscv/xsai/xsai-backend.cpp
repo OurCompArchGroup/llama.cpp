@@ -9,7 +9,6 @@
 #include "ggml-cpu-impl.h"
 #include "ggml-impl.h"
 #include "traits.h"
-#include "common.h" /* GGML_FA_TILE_Q / GGML_FA_TILE_KV */
 
 #if defined(GGML_USE_RV_AME)
 #include "ggml-cpu/arch/riscv/ame/ame-flash-attn.h"
@@ -1162,42 +1161,7 @@ bool xsai_backend_q8_work_size(const struct ggml_tensor * op, uint64_t weight_ge
         }
         return false;
     }
-    xsai_workspace_requirements_t requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    if (xsai_executor_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
-        return false;
-    }
-    /* ggml's compute buffer is not guaranteed to be 64-byte aligned. */
-    size = requirements.size;
-    if (requirements.size != 0) {
-        size += requirements.alignment;
-    }
-    return true;
-}
-
-static bool align_workspace(const xsai_executor_t * plan, void * wdata, size_t wsize,
-                            void ** aligned_out, size_t * size_out) {
-    xsai_workspace_requirements_t requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    if (xsai_executor_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
-        return false;
-    }
-    if (requirements.size == 0) {
-        *aligned_out = wdata;
-        *size_out = wsize;
-        return true;
-    }
-    const size_t alignment = requirements.alignment == 0 ? 1 : requirements.alignment;
-    const uintptr_t base = (uintptr_t) wdata;
-    const uintptr_t aligned = alignment <= 1 ? base : (base + alignment - 1) & ~(uintptr_t) (alignment - 1);
-    const size_t pad = (size_t) (aligned - base);
-    if (wdata == nullptr || pad > wsize || wsize - pad < requirements.size) {
-        return false;
-    }
-    *aligned_out = (void *) aligned;
-    *size_out = wsize - pad;
+    size = 0;
     return true;
 }
 
@@ -1223,17 +1187,9 @@ bool xsai_backend_q8_compute(struct ggml_compute_params * params, struct ggml_te
     if (params->ith != 0) {
         return true;
     }
-    void * workspace = nullptr;
-    size_t workspace_size = 0;
-    if (!align_workspace(plan, params->wdata, params->wsize, &workspace, &workspace_size)) {
-        count_route(op->op, false);
-        return false;
-    }
     const xsai_q8_bind bind = {
         op->src[1]->data,
         op->data,
-        workspace,
-        workspace_size,
     };
     const xsai_status_t status = xsai_q8_cache_execute(plan, &key, &bind);
     if (status != XSAI_STATUS_SUCCESS) {
@@ -1244,6 +1200,7 @@ bool xsai_backend_q8_compute(struct ggml_compute_params * params, struct ggml_te
 }
 
 bool xsai_backend_work_size(int n_threads, const struct ggml_tensor * op, size_t & size) {
+    (void) n_threads;
     if (!backend_enabled() || op == nullptr) {
         return false;
     }
@@ -1270,44 +1227,7 @@ bool xsai_backend_work_size(int n_threads, const struct ggml_tensor * op, size_t
         }
         return false;
     }
-    xsai_workspace_requirements_t requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    if (xsai_executor_read_requirements(plan, &requirements) != XSAI_STATUS_SUCCESS) {
-        return false;
-    }
-    size = requirements.size;
-    if (requirements.size != 0) {
-        size += requirements.alignment;
-    }
-    if (op->op == GGML_OP_SOFT_MAX) {
-        const size_t cpu_scratch = sizeof(float) * (size_t) op->ne[0] * (size_t) std::max(n_threads, 1);
-        if (cpu_scratch > size) {
-            size = cpu_scratch;
-        }
-    }
-    if (op->op == GGML_OP_FLASH_ATTN_EXT) {
-        /* Claiming the node skips the CPU switch, including the AME FA fast
-         * path inside it, so this scratch also has to cover those fallbacks.
-         * The CPU tiled FA uses GGML_FA_TILE_Q/KV floats per thread. */
-        const int64_t dk = op->src[1]->ne[0];
-        const int64_t dv = op->src[2]->ne[0];
-        const uint64_t n_tasks = (uint64_t) std::max(n_threads, 1);
-        const uint64_t cpu_scratch = (uint64_t) sizeof(float) * n_tasks *
-            (uint64_t) ((int64_t) GGML_FA_TILE_Q * dk +
-                        2 * (int64_t) GGML_FA_TILE_Q * GGML_FA_TILE_KV +
-                        (int64_t) GGML_FA_TILE_Q * dv +
-                        (int64_t) GGML_FA_TILE_KV * dv);
-        if (cpu_scratch > size) {
-            size = (size_t) cpu_scratch;
-        }
-#if defined(GGML_USE_RV_AME)
-        const size_t ame_scratch = ggml_ame_flash_attn_ext_work_size(op);
-        if (ame_scratch > size) {
-            size = ame_scratch;
-        }
-#endif
-    }
+    size = 0;
     return true;
 }
 
@@ -1342,14 +1262,7 @@ bool xsai_backend_compute(struct ggml_compute_params * params, struct ggml_tenso
     if (params->ith != 0) {
         return true;
     }
-    void * workspace = nullptr;
-    size_t workspace_size = 0;
-    if (!align_workspace(plan, params->wdata, params->wsize, &workspace, &workspace_size)) {
-        count_route(op->op, false);
-        return false;
-    }
-    const xsai_status_t status = xsai_general_cache_execute(
-        plan, &built.operation, workspace, workspace_size);
+    const xsai_status_t status = xsai_general_cache_execute(plan, &built.operation);
     if (status != XSAI_STATUS_SUCCESS) {
         adapter_error("execute", status);
     }
@@ -1400,22 +1313,25 @@ extern "C" void xsai_backend_print_report(void) {
     std::fprintf(stderr,
                  "xsai-backend plan_create=%" PRIu64 " key_miss=%" PRIu64
                  " cache_hit=%" PRIu64 " execute=%" PRIu64
-                 " prepared_bytes=%" PRIu64 " prepared_peak_bytes=%" PRIu64 "\n",
+                 " prepared_bytes=%" PRIu64 " prepared_peak_bytes=%" PRIu64
+                 " executor_live=%" PRIu64 " executor_scratch=%" PRIu64
+                 " executor_scratch_peak=%" PRIu64 "\n",
                  (uint64_t) xsai_plan_create_count(),
                  (uint64_t) xsai_plan_key_miss_count(),
                  (uint64_t) xsai_plan_cache_hit_count(),
                  (uint64_t) xsai_plan_execute_count(),
                  (uint64_t) xsai_prepared_bytes(),
-                 (uint64_t) xsai_prepared_peak_bytes());
+                 (uint64_t) xsai_prepared_peak_bytes(),
+                 (uint64_t) xsai_executor_live_count(),
+                 (uint64_t) xsai_executor_scratch_bytes(),
+                 (uint64_t) xsai_executor_scratch_peak_bytes());
     std::fprintf(stderr,
                  "xsai-backend observe prepare_count=%" PRIu64 " prepare_ns=%" PRIu64
                  " plan_create_count=%" PRIu64 " plan_create_ns=%" PRIu64
-                 " workspace_count=%" PRIu64 " workspace_ns=%" PRIu64
                  " execute_count=%" PRIu64 " execute_ns=%" PRIu64
                  " kernel_count=%" PRIu64 " kernel_ns=%" PRIu64 "\n",
                  (uint64_t) observed.prepare_count, (uint64_t) observed.prepare_ns,
                  (uint64_t) observed.plan_create_count, (uint64_t) observed.plan_create_ns,
-                 (uint64_t) observed.workspace_count, (uint64_t) observed.workspace_ns,
                  (uint64_t) observed.execute_count, (uint64_t) observed.execute_ns,
                  (uint64_t) observed.kernel_count, (uint64_t) observed.kernel_ns);
 }

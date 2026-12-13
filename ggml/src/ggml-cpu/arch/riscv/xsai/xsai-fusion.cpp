@@ -171,7 +171,7 @@ xsai_add_rms_fusion_decision_t decide(const xsai_add_rms_fusion_facts_t & facts)
 /*
  * The library owns the decision on whether the op has a usable kernel. The
  * answer depends only on the operation metadata, so one successful probe per
- * fingerprint is enough; data pointers and workspace are not part of it.
+ * fingerprint is enough; data pointers are not part of it.
  */
 std::mutex g_probe_mu;
 std::unordered_set<uint64_t> g_probe_ok;
@@ -187,10 +187,9 @@ bool implementation_available(const xsai_operation_t * operation) {
             return true;
         }
     }
-    xsai_workspace_requirements_t requirements = {};
-    requirements.struct_size = sizeof(requirements);
-    requirements.abi_version = XSAI_BLAS_ABI_VERSION;
-    const xsai_status_t status = xsai_operation_workspace(operation, &requirements);
+    xsai_executor_t * executor = nullptr;
+    const xsai_status_t status = xsai_executor_create(operation, &executor);
+    xsai_executor_destroy(executor);
     if (status != XSAI_STATUS_SUCCESS) {
         return false;
     }

@@ -26,7 +26,7 @@ enum {
 /*
  * ADD -> RMS_NORM pattern check. This does not run fused math, does not
  * select a kernel, and does not rewrite the ggml graph. Availability is probed
- * with xsai_operation_workspace() for XSAI_OPERATION_FUSED_ADD_RMS_NORM on the same operation
+ * with xsai_executor_create() for XSAI_OPERATION_FUSED_ADD_RMS_NORM on the same operation
  * metadata. On ACCEPT the caller-owned xsai_tensor_t slots and xsai operation describe
  * a fused op. A miss leaves those outputs untouched so the two original ops
  * stay in place.

@@ -11,8 +11,7 @@
 /*
  * Metadata-stable identity of one GEMM executor over a Q8_0-derived
  * INT8_PER_CHANNEL prepared weight. The hash covers typed tensor metadata,
- * attributes, dispatch options and prepared-weight identity, but never data
- * pointers or workspace.
+ * attributes, dispatch options and prepared-weight identity, but never data pointers.
  */
 struct xsai_q8_key {
     uint64_t fingerprint;
@@ -29,8 +28,6 @@ struct xsai_q8_key {
 struct xsai_q8_bind {
     const void * activation;
     void * output;
-    void * workspace;
-    size_t workspace_size;
 };
 
 /* One call's typed metadata and storage. */
@@ -65,16 +62,15 @@ xsai_status_t xsai_q8_cache_execute(
 /* Operation kind cached for op, or -1. Diagnostic and test hook. */
 xsai_operation_kind_t xsai_plan_cached_kind(const void * op);
 
-xsai_status_t xsai_executor_read_requirements(
-    const xsai_executor_t * executor,
-    xsai_workspace_requirements_t * requirements);
-
 uint64_t xsai_plan_create_count(void);
 uint64_t xsai_plan_cache_hit_count(void);
 uint64_t xsai_plan_key_miss_count(void);
 uint64_t xsai_plan_execute_count(void);
 uint64_t xsai_prepared_bytes(void);
 uint64_t xsai_prepared_peak_bytes(void);
+uint64_t xsai_executor_scratch_bytes(void);
+uint64_t xsai_executor_scratch_peak_bytes(void);
+uint64_t xsai_executor_live_count(void);
 void xsai_plan_cache_reset_counts(void);
 void xsai_plan_cache_clear(void);
 size_t xsai_plan_cache_live(void);
@@ -113,5 +109,4 @@ xsai_executor_t * xsai_general_cache_get_or_create(
     xsai_status_t * status_out = nullptr);
 xsai_executor_t * xsai_general_cache_lookup(const void * op, uint64_t key);
 xsai_status_t xsai_general_cache_execute(
-    xsai_executor_t * executor, const xsai_operation_t * operation,
-    void * workspace, size_t workspace_size);
+    xsai_executor_t * executor, const xsai_operation_t * operation);
