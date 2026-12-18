@@ -1,0 +1,200 @@
+# XSAI
+
+`ggml-xsai` registers an accelerator named `XSAI`. The llama model loader
+uses GGML's accelerator buffer selection, including with `-ngl 0`. GGML
+partitions the graph between the accelerator and the ordinary CPU backend.
+The latter retains its RISC-V vector kernels, without an AME adapter,
+accelerator allocator or dependency on xsai-blas.
+
+## Build
+
+Use a C++20 xsai-blas installation built for the same target as llama.cpp.
+For a native reference build, set `BLAS` to the xsai-blas source directory:
+
+```sh
+cmake -S "$BLAS" -B build/blas -DCMAKE_BUILD_TYPE=Release \
+    -DXSAI_BLAS_BUILD_TESTS=OFF -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+    -DCMAKE_INSTALL_PREFIX="$PWD/build/provider"
+cmake --build build/blas -j
+cmake --install build/blas
+cmake -S . -B build/xsai -DGGML_XSAI=ON \
+    -Dxsai-blas_DIR="$PWD/build/provider/lib/cmake/xsai-blas" \
+    -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release
+cmake --build build/xsai -j --target test-xsai test-xsai-gguf test-backend-ops llama-bench
+ctest --test-dir build/xsai -R '^test-xsai$' --output-on-failure
+build/xsai/bin/test-backend-ops test -b XSAI -o MUL_MAT \
+    -p 'type_a=q8_0,type_b=f32,m=64,n=64,k=64,'
+```
+
+For RISC-V Linux, use separate build and install directories. Configure
+xsai-blas with its `linux-xsai` or `linux-gcc` preset and llama.cpp with
+`cmake/riscv64-toolchain.cmake`. Point `xsai-blas_DIR` at the **target**
+installation. Only xsai-blas compiles matrix instructions. A default build
+with `GGML_XSAI=OFF` does not search for xsai-blas.
+
+## Supported operations
+
+| GGML operation | XSAI path |
+| --- | --- |
+| `MUL_MAT` | Contiguous 2-D BF16, Q8_0, standard GGML MXFP4 or explicitly bound scaled I8 weights, FP32 activations and output. |
+| `FLASH_ATTN_EXT` | FP32 queries and output, FP16 keys and values, matching batch counts, grouped-query heads, optional FP16 mask and FP32 sinks. The innermost dimension must be dense. |
+| `ADD`, `MUL`, `DIV` | Contiguous FP32 operands of identical shape. `MUL` also accepts a vector of length `ne[0]` as the second operand. |
+| `ROPE` | Full-width NEOX, one batch, I32 positions, no frequency factors or extrapolation. |
+| `SET_ROWS` | Contiguous FP32 rows into a 2-D FP16 KV cache with I64 indices. |
+| `GLU` | Split SwiGLU with separate, same-shape contiguous FP32 gate and up tensors. |
+| `SiLU`, `RMS_NORM`, `SOFT_MAX` | Contiguous FP32 tensors. Standalone softmax requires a nonnegative scale and no mask, bias or sinks. |
+
+GGML schedules other cases, including batched matrix multiplication and
+masked standalone softmax, on another compatible backend such as CPU.
+An XSAI assignment does not guarantee an AME instruction: xsai-blas selects
+the kernel for the target, dimensions and data types. Check the graph split
+count in verbose model logs when evaluating transfer costs.
+
+## Scaled I8 weights
+
+Use `ggml-xsai.h` for explicit weights, not a type cast of Q8_0. In GGML
+dimension order the codes are I8 `[K,N]`, with K contiguous. The scales
+are FP32 `[N]` for `GGML_XSAI_Q8_CHANNEL` or `[1]` for
+`GGML_XSAI_Q8_TENSOR`. Allocate the weights, codes and scales in disjoint
+XSAI storage. For a contiguous FP32 `[K,N]` source and FP32 `[K,M]` input:
+
+```cpp
+auto * product = ggml_mul_mat(ctx, codes, input);
+if (!ggml_backend_xsai_quantize_q8(source, codes, scales, format) ||
+    !ggml_backend_xsai_bind_q8(product, codes, scales, format)) {
+    return false;
+}
+ggml_build_forward_expand(graph, product);
+```
+
+Skip quantization if the codes and scales were loaded directly. Bind
+before building the graph so the scheduler sees both operands. Keep them
+alive throughout execution. Leave the product unallocated for the scheduler
+or allocate it on XSAI. Binding rejects CPU destinations, overlapping storage
+and invalid scale ranges without modifying the product. A
+generic CPU `MUL_MAT` cannot interpret this extension. Dynamic backends
+export both functions through `ggml_backend_reg_get_proc_address`.
+
+Channel weights use per-token activation scales. Tensor weights use one
+activation scale across the entire input, integer GEMM and a separate
+FP32 scaling pass. For one token the same scale can be broadcast to the
+channel kernel. Neither format uses the per-32-element scales of Q8_0.
+Providers advertising `XSAI_HAS_Q8_TENSOR_GEMM` handle the multi-token
+scaled tensor product directly. Otherwise the adapter quantizes the whole
+input and calls the integer GEMM. Do not substitute per-panel scales.
+
+## Internal Qwen3 GGUF format
+
+This fork supports single-file dense Qwen3 models with explicit I8
+projections and FP32 scales. No new GGUF tensor type is required.
+The converter requires NumPy and the dependencies of the local `gguf-py`.
+Run from the llama.cpp root. Use fresh output paths.
+
+```sh
+for fmt in channel tensor; do
+    python3 convert-xsai-gguf.py Qwen3-0.6B-q8_0.gguf "qwen3-$fmt.gguf" --format "$fmt" || exit 1
+    python3 tests/test-xsai-gguf.py build/xsai/bin/test-xsai-gguf "qwen3-$fmt.gguf" || exit 1
+done
+```
+
+The converter reads Q8_0, F16 or F32 projection values and requantizes
+them. It keeps the input embedding and emits a separate `output.weight`
+when the original model tied the two. Every block has seven projection
+matrices; each matrix and the output head have a companion tensor named
+`<name>_scale`. The metadata is `xsai.version` (UINT32, 1) and
+`xsai.weight_format` (`q8_channel` or `q8_tensor`). Scales must be finite
+and positive. Model loading requires an available XSAI device, actual
+weight data and allocated storage; synthetic and no-allocation modes
+are not supported. Unmodified Q8_0 models keep their existing path.
+
+The test runs PP256 on token IDs 100–355 with CPU KV, checks finite,
+nonconstant last-token logits, and tests nine malformed copies per format.
+It needs disk space for one temporary model. To check two builds with
+different fusion settings on the same host and provider, compare all logits:
+
+```sh
+build/plain/bin/test-xsai-gguf qwen3-tensor.gguf --logits plain.f32
+build/fused/bin/test-xsai-gguf qwen3-tensor.gguf --logits fused.f32
+cmp plain.f32 fused.f32
+```
+
+This compares implementations on the same input. It does not measure
+quantization quality or predict throughput on a RISC-V device.
+
+## Memory and dispatch
+
+On a real RISC-V target, initialize a physically contiguous xsai-blas pool
+before the first backend query. On an exclusively reserved C-lab device
+with a matching device tree, `XSAI_ALLOC_MODE=clab` explicitly requests the
+1 GiB application mapping. Never share this mapping with another allocator
+or process. With no pool or a failed initialization the registry exposes
+no XSAI device; CPU execution remains available.
+The first device enumeration fixes availability for the life of the process.
+
+For QEMU-user functional tests only, pass `-E XSAI_ALLOC_MODE=anon` to
+`qemu-riscv64` with matrix and vector support enabled. Native reference
+builds use the host pool and scalar BLAS kernels. Neither run measures
+hardware speed. Check that `test-xsai` runs and that `test-backend-ops`
+reports actual cases for `XSAI`, not just a successful process exit.
+
+Device buffers use GGML tensor layouts. The scheduler transfers operands
+when changing backends. Write tensors through the GGML buffer API so cached
+weight conversions are invalidated. Unsupported operations are rejected by
+`supports_op` before execution. A failed device call returns an error;
+callers must not retry a partially executed graph on the CPU.
+
+BF16 weights are viewed directly. Q8_0 and MXFP4 weights expand to one
+signed byte per element plus one FP32 scale per 32 elements. Budget for
+both the original weights and the expanded representation. Only buffers
+marked as weights can retain conversions across calls. Writes or frees
+invalidate entries for the whole buffer. Under memory pressure, the backend
+evicts least recently used entries and can skip retaining new conversions.
+Ordinary projections use `xsai::gemm(input, weight, output)`. Only panel
+reuse and AM dispatch tracing need the `xsai::Gemm` object. Both paths retry
+once after evicting cached weights if workspace allocation fails.
+When the graph permits, a single-consumer
+RMS normalization and its gamma multiplication run together. An eligible
+SwiGLU feeding a groupwise or channel down projection produces 64- or
+128-row FP32 panels for the same GEMM operator, which quantizes each panel.
+An exposed intermediate, another consumer or a tensor-wide activation
+scale prevents this optimization. It is not a single fused kernel.
+
+`-DGGML_XSAI_FUSED_Q8=ON` enables an experimental graph-local I8 activation
+cache for eligible projections with the same source and format. Writes
+that overlap the source invalidate the cache. An unexposed single-use
+SwiGLU may also produce I8 codes directly, computing the peak first and
+then evaluating again to quantize. All source reads finish before writing
+the down projection. This is distinct from FP32 panel reuse, which must
+decline when the output aliases a gate or up input. The option defaults
+to OFF: the extra evaluation and I32 scratch can outweigh the saved traffic.
+
+Single-batch attention without bias or sinks can pass each head's strides
+directly to BLAS and write the final output layout, including with a
+shared, unpadded FP16 mask. The general path can allocate scratch to pack
+inputs and reorder the output.
+
+## Verification
+
+`test-xsai` checks that the scheduler actually runs `MUL_MAT` on XSAI and
+`SQR` on CPU. It repeats the graph after replacing weights and checks
+masked grouped-query attention, in-place normalization and rejection of an
+unsupported graph before any output is written. The pp256 cases also check
+nonzero weight quantization, both scale granularities, exposed SwiGLU
+output, weighted normalization, NEOX rotation and KV writes including an
+invalid last row that must leave the entire cache unchanged. A causal GQA
+test compares nonzero Q/K/V with a scalar reference. A separate scheduled
+test updates CPU and XSAI caches twice and checks the attention result after
+each update. Run the same binary under
+QEMU-user for the RISC-V build.
+
+For numerical comparisons against the reference backend, run:
+
+```sh
+build/xsai/bin/test-backend-ops test -b XSAI -o MUL_MAT \
+    -p 'type_a=(mxfp4|bf16|q8_0),type_b=f32,m=(64|128|256|288),n=(64|128),k=(32|64|128|256|288),bs=\[1,1\],nr=\[1,1\]'
+build/xsai/bin/test-backend-ops test -b XSAI -o FLASH_ATTN_EXT \
+    -p 'hsk=128,hsv=128,nh=1,nr23=\[1,1\],kv=64,nb=64,mask=1,sinks=0.*type_KV=f16'
+```
+
+An explicit backend selection fails if the device is absent or if the
+test filter runs no cases. Model generation alone can succeed on CPU.
