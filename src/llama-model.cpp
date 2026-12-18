@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "ggml-xsai.h"
 
 #include "llama-impl.h"
 #include "llama-mmap.h"
@@ -433,6 +434,9 @@ static buft_list_t make_gpu_buft_list(ggml_backend_dev_t dev, llama_split_mode s
 }
 
 struct llama_model::impl {
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> q8_scales;
+    decltype(&ggml_backend_xsai_bind_q8) bind = nullptr;
+    ggml_xsai_q8_format q8_format = GGML_XSAI_Q8_CHANNEL;
     impl() = default;
     ~impl() = default;
 
@@ -2472,6 +2476,15 @@ void llama_model::load_vocab(llama_model_loader & ml) {
     vocab.load(ml, kv);
 }
 
+void llama_model::bind_q8(ggml_tensor * product) const {
+    auto * codes = product->src[0];
+    const auto found = pimpl->q8_scales.find(codes);
+    if (found == pimpl->q8_scales.end() || !pimpl->bind ||
+        !pimpl->bind(product, codes, found->second, pimpl->q8_format)) {
+        throw std::runtime_error(format("cannot bind scaled I8 projection %s", codes->name));
+    }
+}
+
 bool llama_model::load_tensors(llama_model_loader & ml) {
     const auto & split_mode   = params.split_mode;
     const auto & use_mlock    = params.use_mlock;
@@ -2486,6 +2499,33 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     const int n_gpu_layers = this->n_gpu_layers();
 
     const bool use_mmap_buffer = true;
+
+    ggml_backend_buffer_type_t q8_buft = nullptr;
+    const auto * meta = ml.meta.get();
+    const auto format_key = gguf_find_key(meta, "xsai.weight_format");
+    const auto version_key = gguf_find_key(meta, "xsai.version");
+    if (format_key >= 0 || version_key >= 0) {
+        if (arch != LLM_ARCH_QWEN3 || format_key < 0 || version_key < 0 ||
+            gguf_get_kv_type(meta, version_key) != GGUF_TYPE_UINT32 || gguf_get_val_u32(meta, version_key) != 1 ||
+            gguf_get_kv_type(meta, format_key) != GGUF_TYPE_STRING || use_synthetic_weights || ml.no_alloc) {
+            throw std::runtime_error("invalid or unsupported XSAI GGUF metadata or allocation mode");
+        }
+        const std::string mode = gguf_get_val_str(meta, format_key);
+        if (mode != "q8_tensor" && mode != "q8_channel") {
+            throw std::runtime_error("unknown XSAI weight format: " + mode);
+        }
+        pimpl->q8_format = mode == "q8_tensor" ? GGML_XSAI_Q8_TENSOR : GGML_XSAI_Q8_CHANNEL;
+        auto * device = ggml_backend_dev_by_name("XSAI");
+        if (!device) {
+            throw std::runtime_error("scaled XSAI GGUF requires the XSAI backend");
+        }
+        q8_buft = ggml_backend_dev_buffer_type(device);
+        pimpl->bind = reinterpret_cast<decltype(pimpl->bind)>(ggml_backend_reg_get_proc_address(
+            ggml_backend_dev_backend_reg(device), "ggml_backend_xsai_bind_q8"));
+        if (!pimpl->bind || !ml.get_tensor_meta("output.weight")) {
+            throw std::runtime_error("scaled XSAI GGUF needs a binding procedure and explicit output.weight");
+        }
+    }
 
     LLAMA_LOG_INFO("%s: loading model tensors, this can take a while... (mmap = %s, direct_io = %s, synthetic = %s)\n",
         __func__, use_mmap_weights ? "true" : "false", ml.use_direct_io ? "true" : "false", use_synthetic_weights ? "true" : "false");
@@ -2678,6 +2718,22 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                 }
             } else {
                 op = info.op;
+            }
+
+            if (op == GGML_OP_MUL_MAT && (q8_buft || t_meta->type == GGML_TYPE_I8)) {
+                const std::string scale_name = tn.str() + "_scale";
+                const auto * scale_meta = ml.get_tensor_meta(scale_name.c_str());
+                if (!q8_buft || t_meta->type != GGML_TYPE_I8 || !ggml_is_matrix(t_meta) ||
+                    t_meta->ne[0] > INT32_MAX / (128 * 128) || !scale_meta || scale_meta->type != GGML_TYPE_F32 ||
+                    !ggml_is_vector(scale_meta) || (flags & TENSOR_DUPLICATED)) {
+                    throw std::runtime_error("invalid XSAI projection or scale: " + tn.str());
+                }
+                const auto count = pimpl->q8_format == GGML_XSAI_Q8_CHANNEL ? t_meta->ne[1] : 1;
+                auto * context = ctx_for_buft(q8_buft);
+                auto * codes = ml.create_tensor(context, tn, ne, flags);
+                auto * scale = ml.create_tensor(context, scale_name, {count}, 0);
+                pimpl->q8_scales.emplace(codes, scale);
+                return codes;
             }
 
             // sanity checks
@@ -7002,6 +7058,9 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
         }
     }
 
+    if (q8_buft && pimpl->q8_scales.size() != size_t(n_layer) * 7 + 1) {
+        throw std::runtime_error("incomplete XSAI projections");
+    }
     ml.done_getting_tensors();
 
     // init_mappings() also computes size_data for the non-mmap load path.
@@ -7177,6 +7236,17 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
     for (auto & [ctx, buf_map] : ctx_buf_maps) {
         if (!ml.load_all_data(ctx, buf_map, use_mlock ? &pimpl->mlock_mmaps : NULL, params.progress_callback, params.progress_callback_user_data)) {
             return false;
+        }
+    }
+
+    for (const auto & entry : pimpl->q8_scales) {
+        const auto * scale = entry.second;
+        std::vector<float> values(ggml_nelements(scale));
+        ggml_backend_tensor_get(scale, values.data(), 0, ggml_nbytes(scale));
+        for (float value : values) {
+            if (!std::isfinite(value) || value <= 0) {
+                throw std::runtime_error(format("invalid XSAI scale in %s", scale->name));
+            }
         }
     }
 
@@ -8185,11 +8255,7 @@ llama_model_params llama_model_default_params() {
         /*.progress_callback_user_data =*/ nullptr,
         /*.kv_overrides                =*/ nullptr,
         /*.vocab_only                  =*/ false,
-#ifdef GGML_XSAI_ALLOC
-        /*.use_mmap                    =*/ false,
-#else
         /*.use_mmap                    =*/ true,
-#endif
         /*.use_direct_io               =*/ false,
         /*.use_mlock                   =*/ false,
         /*.check_tensors               =*/ false,

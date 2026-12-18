@@ -157,16 +157,6 @@ option(GGML_AVX512           "ggml: enable AVX512F"          OFF)
 option(GGML_AVX512_VBMI      "ggml: enable AVX512-VBMI"      OFF)
 option(GGML_AVX512_VNNI      "ggml: enable AVX512-VNNI"      OFF)
 option(GGML_AVX512_BF16      "ggml: enable AVX512-BF16"      OFF)
-option(GGML_XSAI_ALLOC        "ggml: use XSAI custom allocator for reserved memory" OFF)
-if (GGML_XSAI_ALLOC)
-    add_compile_definitions(GGML_XSAI_ALLOC)
-    if (RESERVED_PHYS_BASE_ADDR)
-        add_compile_definitions(RESERVED_PHYS_BASE_ADDR=${RESERVED_PHYS_BASE_ADDR})
-    endif()
-    if (RESERVED_MEMORY_SIZE)
-        add_compile_definitions(RESERVED_MEMORY_SIZE=${RESERVED_MEMORY_SIZE})
-    endif()
-endif()
 
 if (NOT MSVC)
     # in MSVC F16C and FMA is implied with AVX2/AVX512
@@ -185,7 +175,7 @@ option(GGML_RV_ZVFH          "ggml: enable riscv zvfh"       ON)
 option(GGML_RV_ZVFBFWMA      "ggml: enable riscv zvfbfwma"   OFF)
 option(GGML_RV_ZICBOP        "ggml: enable riscv zicbop"     ON)
 option(GGML_RV_ZIHINTPAUSE   "ggml: enable riscv zihintpause "  ON)
-option(GGML_RV_AME           "ggml: enable riscv ame"        OFF)
+option(GGML_XSAI             "ggml: use the xsai-blas accelerator backend" OFF)
 option(GGML_XTHEADVECTOR     "ggml: enable xtheadvector"     OFF)
 option(GGML_VXE              "ggml: enable vxe"              ${GGML_NATIVE})
 
@@ -329,6 +319,7 @@ set(GGML_PUBLIC_HEADERS
     include/ggml-alloc.h
     include/ggml-backend.h
     include/ggml-blas.h
+    include/ggml-xsai.h
     include/ggml-cann.h
     include/ggml-cpp.h
     include/ggml-cuda.h
