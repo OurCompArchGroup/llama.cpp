@@ -121,6 +121,43 @@ cmp plain.f32 fused.f32
 This compares implementations on the same input. It does not measure
 quantization quality or predict throughput on a RISC-V device.
 
+## PP256 projection integration check
+
+`GGML_XSAI_PROJECTIONS` defaults to OFF and requires `GGML_XSAI_FUSED_Q8`
+and an installed xsai-blas with `xsai/projections.hpp`. For per-channel
+weights, consecutive projections with one input can use `project_shared`.
+Separated projections can reuse codes through `gemm_q8` without reordering
+nodes. A single-use SwiGLU can feed `project_down` unless its result is
+exposed or the destination overlaps a source. Other formats keep their
+existing paths. A selected projection that fails aborts graph execution.
+
+Use separate native Unix Makefiles builds of the same source with the
+same static provider. Set `MODEL` to the converted Qwen3-0.6B channel GGUF.
+
+```sh
+prefix="$PWD/build/provider"
+for mode in OFF ON; do
+    cmake -G "Unix Makefiles" -S . -B "build/channel-$mode" \
+        -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF \
+        -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_XSAI=ON \
+        -DGGML_XSAI_FUSED_Q8=ON -DGGML_XSAI_PROJECTIONS="$mode" \
+        -Dxsai-blas_DIR:PATH="$prefix/lib/cmake/xsai-blas"
+    cmake --build "build/channel-$mode" --target test-xsai test-xsai-gguf -j2
+    "build/channel-$mode/bin/test-xsai"
+done
+python3 tests/test-xsai-projections.py "$MODEL" "$prefix" \
+    build/channel-OFF build/channel-ON build/channel-results
+```
+
+Use a fresh results directory. The check records input hashes, verifies
+link commands, enables `GGML_XSAI_TRACE_PROJECTIONS=1` and requires one
+matching dispatch for every candidate weight, including the last layer's
+single-row FFN and the vocabulary projection. It compares all 151936
+last-token logits bit for bit. This isolates projection dispatch, not the
+effect of replacing the BLAS package. The host uses scalar kernels and
+CPU KV; it does not exercise target Fast SwiGLU or BF16 attention. Disable
+tracing for timing runs.
+
 ## Memory and dispatch
 
 On a real RISC-V target, initialize a physically contiguous xsai-blas pool
