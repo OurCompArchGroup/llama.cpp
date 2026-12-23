@@ -28,7 +28,14 @@ struct ActivationCache {
 
     bool project(ggml_tensor * product, bool glu);
     bool matches(const ggml_tensor * product) const;
+#ifdef GGML_XSAI_PROJECTIONS
+    bool project_channel(ggml_tensor * const * products, int count, bool glu);
+#endif
+    bool prepare(const ggml_tensor * product, bool glu);
 };
+#ifdef GGML_XSAI_PROJECTIONS
+void trace_projection(const ggml_tensor * product, const char * route);
+#endif
 #endif
 
 }

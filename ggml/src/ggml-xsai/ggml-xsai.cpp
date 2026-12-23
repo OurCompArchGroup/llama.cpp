@@ -5,6 +5,9 @@
 #include "ops.hpp"
 
 #include <xsai/memory.h>
+#ifdef GGML_XSAI_PROJECTIONS
+#include <xsai/hardware.hpp>
+#endif
 
 #include <cstdlib>
 #include <cstring>
@@ -114,6 +117,40 @@ static bool scaled_prefill(const ggml_tensor * product) {
            ggml_nelements(product->src[1]) <= INT32_MAX;
 }
 
+#ifdef GGML_XSAI_PROJECTIONS
+static bool channel_projection(const ggml_tensor * op) {
+    if (!scaled_prefill(op) || op->op_params[2] != GGML_XSAI_Q8_CHANNEL) {
+        return false;
+    }
+#ifdef __riscv
+    return op->ne[0] % 128 == 0 && reinterpret_cast<uintptr_t>(op->src[0]->data) % 64 == 0 &&
+           xsai::Hardware::current().fits({128, 128, 64}, xsai::DType::i8());
+#else
+    return true;
+#endif
+}
+
+static int projection_count(const ggml_cgraph * graph, int index) {
+    const auto * first = graph->nodes[index];
+    int count = 1;
+    while (count < 3 && index + count < graph->n_nodes) {
+        const auto * next = graph->nodes[index + count];
+        if (!channel_projection(next) || next->src[1] != first->src[1]) {
+            break;
+        }
+        for (int previous = 0; previous < count; ++previous) {
+            const auto * op = graph->nodes[index + previous];
+            if (!disjoint(op, next) || !disjoint(op, next->src[0]) || !disjoint(op, next->src[2]) ||
+                !disjoint(next, op->src[0]) || !disjoint(next, op->src[2])) {
+                return count;
+            }
+        }
+        ++count;
+    }
+    return count;
+}
+#endif
+
 static bool shared_input(const ggml_cgraph * graph, int index) {
     const auto * product = graph->nodes[index];
     const auto * source = product->src[1];
@@ -166,14 +203,37 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             activation = {};
         }
         if (scaled_prefill(op)) {
-            const bool share = shared_input(graph, index);
-            if (share || activation.matches(op)) {
-                const bool success = activation.project(op, false);
-                if (!share || !success) {
-                    activation = {};
-                }
-                if (success) {
+#ifdef GGML_XSAI_PROJECTIONS
+            if (channel_projection(op)) {
+                const int count = projection_count(graph, index);
+                const int last = index + count - 1;
+                const bool share = shared_input(graph, last);
+                if (count > 1 || share || activation.matches(op)) {
+                    if (!activation.project_channel(graph->nodes + index, count, false)) {
+                        GGML_LOG_ERROR("XSAI: channel projection failed at %s\n", op->name);
+                        return GGML_STATUS_FAILED;
+                    }
+                    if (!share) {
+                        activation = {};
+                    }
+                    index = last;
                     continue;
+                }
+            } else
+#endif
+            {
+                const bool share = shared_input(graph, index);
+                if (share || activation.matches(op)) {
+                    const bool success = activation.project(op, false);
+                    if (!share || !success) {
+                        activation = {};
+                    }
+                    if (success) {
+#ifdef GGML_XSAI_PROJECTIONS
+                        trace_projection(op, "activation_cache");
+#endif
+                        continue;
+                    }
                 }
             }
         }
@@ -223,6 +283,11 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             GGML_LOG_ERROR("XSAI: failed to execute %s (%s)\n", op->name, ggml_op_desc(op));
             return GGML_STATUS_FAILED;
         }
+#ifdef GGML_XSAI_PROJECTIONS
+        if (op->op == GGML_OP_MUL_MAT) {
+            trace_projection(op, "gemm");
+        }
+#endif
     }
     return GGML_STATUS_SUCCESS;
 }

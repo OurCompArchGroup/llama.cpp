@@ -10,6 +10,10 @@
 
 #include <xsai/blas.hpp>
 #include <xsai/memory/pool.hpp>
+#ifdef GGML_XSAI_PROJECTIONS
+#include <xsai/projections.hpp>
+#include <cstdlib>
+#endif
 
 #include <algorithm>
 #include <cstring>
@@ -227,10 +231,9 @@ bool ActivationCache::matches(const ggml_tensor * product) const {
     return source && source == product->src[1] && format == product->op_params[2];
 }
 
-bool ActivationCache::project(ggml_tensor * product, bool glu) {
+bool ActivationCache::prepare(const ggml_tensor * product, bool glu) {
     const auto * input = product->src[1];
-    const auto * weight = product->src[0];
-    const int64_t rows = input->ne[1], depth = input->ne[0], columns = weight->ne[1];
+    const int64_t rows = input->ne[1], depth = input->ne[0];
     const bool tensor = product->op_params[2] == GGML_XSAI_Q8_TENSOR;
     const bool reuse = !glu && matches(product);
     xsai::memory::Pool pool;
@@ -256,6 +259,96 @@ bool ActivationCache::project(ggml_tensor * product, bool glu) {
         source = input;
         format = product->op_params[2];
     }
+    return true;
+}
+
+#ifdef GGML_XSAI_PROJECTIONS
+void trace_projection(const ggml_tensor * product, const char * route) {
+    static const bool enabled = [] {
+        const char * value = std::getenv("GGML_XSAI_TRACE_PROJECTIONS");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    if (enabled && product->src[0]->type == GGML_TYPE_I8 && product->op_params[2] == GGML_XSAI_Q8_CHANNEL) {
+        GGML_LOG_INFO("XSAI projection route=%s weight=%s m=%lld n=%lld k=%lld\n", route, product->src[0]->name,
+                      (long long) product->ne[1], (long long) product->ne[0], (long long) product->src[0]->ne[0]);
+    }
+}
+
+bool ActivationCache::project_channel(ggml_tensor * const * products, int count, bool glu) {
+    const auto * input = products[0]->src[1];
+    const int64_t rows = input->ne[1], depth = input->ne[0];
+    const bool reuse = !glu && matches(products[0]);
+    if (!reuse && (glu || count > 1)) {
+        *this = {};
+        xsai::memory::Pool pool;
+        codes = pool.allocate<int8_t>(rows * depth);
+        scales = pool.allocate<float>(rows);
+        if (!codes || !scales) {
+            return false;
+        }
+    } else if (!prepare(products[0], false)) {
+        return false;
+    }
+    const xsai::Activation activation{{codes.data(), {rows, depth}}, {scales.data(), {rows}}};
+    xsai::Projection projections[3];
+    GGML_ASSERT(count > 0 && count <= 3 && (!glu || count == 1));
+    for (int index = 0; index < count; ++index) {
+        const auto * product = products[index];
+        const auto columns = product->ne[0];
+        projections[index] = {
+            {{product->src[0]->data, {depth, columns}, xsai::DType::i8(), xsai::Layout::column_major(depth)},
+             {static_cast<float *>(product->src[2]->data), {1, columns}}, xsai::Format::q8_channel},
+            {static_cast<float *>(product->data), {rows, columns}}};
+    }
+    const auto view = [=](const ggml_tensor * tensor) {
+        return xsai::TensorView(static_cast<float *>(tensor->data), {rows, depth});
+    };
+#ifdef __riscv
+    const xsai::ProjectionOptions options{};
+#else
+    const xsai::ProjectionOptions options{xsai::Backend::scalar, xsai::Backend::scalar};
+#endif
+    const char * route;
+    if (glu) {
+        route = "project_down";
+        if (xsai::project_down(view(input->src[0]), view(input->src[1]), activation, projections[0], options)
+                != xsai::Status::success) {
+            return false;
+        }
+    } else if (!reuse && count > 1) {
+        route = "project_shared";
+        if (xsai::project_shared(view(input), activation, projections, count, options) != xsai::Status::success) {
+            return false;
+        }
+    } else {
+        route = reuse ? "gemm_q8_reuse" : "gemm_q8";
+        for (int index = 0; index < count; ++index) {
+            const auto & projection = projections[index];
+            if (xsai::gemm_q8(activation.codes, activation.scales, projection.weight, projection.output,
+                              {options.product}) != xsai::Status::success) {
+                return false;
+            }
+        }
+    }
+    source = input;
+    format = GGML_XSAI_Q8_CHANNEL;
+    for (int index = 0; index < count; ++index) {
+        trace_projection(products[index], route);
+    }
+    return true;
+}
+#endif
+
+bool ActivationCache::project(ggml_tensor * product, bool glu) {
+    const auto * input = product->src[1];
+    const auto * weight = product->src[0];
+    const int64_t rows = input->ne[1], depth = input->ne[0], columns = weight->ne[1];
+    const bool tensor = product->op_params[2] == GGML_XSAI_Q8_TENSOR;
+    [[maybe_unused]] const bool reuse = !glu && matches(product);
+    if (!prepare(product, glu)) {
+        return false;
+    }
+    xsai::memory::Pool pool;
     auto sums = pool.allocate<int32_t>(rows * columns);
     if (!sums) {
         clear_weight_cache();

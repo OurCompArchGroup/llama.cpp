@@ -131,6 +131,58 @@ static void test_scaled_dispatch(ggml_backend_t device, ggml_backend_t cpu, ggml
     std::printf("XSAI scaled I8 dispatch format=%d passed\n", int(format));
 }
 
+static void test_shared_projections(ggml_backend_t device) {
+    constexpr int width = 128, tokens = 256;
+    ggml_context_ptr ctx(ggml_init({1 << 20, nullptr, true}));
+    auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, width, tokens);
+    ggml_tensor * products[3];
+    for (auto & product : products) {
+        auto * codes = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_I8, width, width);
+        product = ggml_mul_mat(ctx.get(), codes, input);
+        ggml_set_output(product);
+    }
+    auto * scales = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, width);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    const auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(device));
+    const auto bind = reinterpret_cast<decltype(&ggml_backend_xsai_bind_q8)>(
+        ggml_backend_reg_get_proc_address(reg, "ggml_backend_xsai_bind_q8"));
+    GGML_ASSERT(buffer && bind);
+    std::vector<float> factors(width);
+    for (int index = 0; index < width; ++index) {
+        factors[index] = 0.25f * (1 + index % 3);
+    }
+    ggml_backend_tensor_set(scales, factors.data(), 0, ggml_nbytes(scales));
+    auto * graph = ggml_new_graph(ctx.get());
+    for (int branch = 0; branch < 3; ++branch) {
+        auto * product = products[branch];
+        auto * codes = product->src[0];
+        ggml_format_name(codes, "projection.%d", branch);
+        std::vector<int8_t> weights(width * width, 0);
+        for (int col = 0; col < width; ++col) {
+            weights[col * width + col] = branch + 1;
+        }
+        ggml_backend_tensor_set(codes, weights.data(), 0, ggml_nbytes(codes));
+        GGML_ASSERT(bind(product, codes, scales, GGML_XSAI_Q8_CHANNEL));
+        ggml_build_forward_expand(graph, product);
+    }
+    std::vector<float> values(tokens * width), actual(tokens * width);
+    for (float multiplier : {1.f, -2.f}) {
+        for (int index = 0; index < tokens * width; ++index) {
+            values[index] = multiplier * (index % 2 ? 1 : -1) * (index / width % 5);
+        }
+        ggml_backend_tensor_set(input, values.data(), 0, ggml_nbytes(input));
+        GGML_ASSERT(ggml_backend_graph_compute(device, graph) == GGML_STATUS_SUCCESS);
+        for (int branch = 0; branch < 3; ++branch) {
+            ggml_backend_tensor_get(products[branch], actual.data(), 0, ggml_nbytes(products[branch]));
+            for (int index = 0; index < tokens * width; ++index) {
+                const float expected = values[index] * (branch + 1) * factors[index % width];
+                GGML_ASSERT(std::abs(actual[index] - expected) < 0.0001f);
+            }
+        }
+    }
+    std::puts("XSAI pp256 shared projections, two inputs passed");
+}
+
 static void test_scaled_product(ggml_backend_t device, ggml_xsai_q8_format format, bool expose) {
     constexpr int tokens = 256, depth = 64, columns = 128;
     const bool channel = format == GGML_XSAI_Q8_CHANNEL;
@@ -452,6 +504,7 @@ int main() {
     test_attention(device.get(), 256);
     test_scaled_dispatch(device.get(), cpu.get(), GGML_XSAI_Q8_CHANNEL);
     test_scaled_dispatch(device.get(), cpu.get(), GGML_XSAI_Q8_TENSOR);
+    test_shared_projections(device.get());
     test_scaled_product(device.get(), GGML_XSAI_Q8_CHANNEL, false);
     test_scaled_product(device.get(), GGML_XSAI_Q8_CHANNEL, true);
     test_scaled_product(device.get(), GGML_XSAI_Q8_TENSOR, false);
