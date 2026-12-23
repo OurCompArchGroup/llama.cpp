@@ -260,7 +260,21 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             auto * down = graph->nodes[index + 1];
 #ifdef GGML_XSAI_FUSED_Q8
             activation = {};
+#ifdef GGML_XSAI_PROJECTIONS
+            if (channel_projection(down) && down->src[1] == op && disjoint(down, op->src[0]) &&
+                disjoint(down, op->src[1])) {
+                if (!ActivationCache{}.project_channel(&down, 1, true)) {
+                    GGML_LOG_ERROR("XSAI: down projection failed at %s\n", down->name);
+                    return GGML_STATUS_FAILED;
+                }
+                ++index;
+                continue;
+            }
+#endif
             if (scaled_prefill(down) && down->src[1] == op && ActivationCache{}.project(down, true)) {
+#ifdef GGML_XSAI_PROJECTIONS
+                trace_projection(down, "activation_cache");
+#endif
                 ++index;
                 continue;
             }
@@ -275,6 +289,9 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
                 if (!matmul(down, op)) {
                     return GGML_STATUS_FAILED;
                 }
+#ifdef GGML_XSAI_PROJECTIONS
+                trace_projection(down, "panel");
+#endif
                 ++index;
                 continue;
             }
