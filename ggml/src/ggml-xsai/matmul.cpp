@@ -30,6 +30,14 @@ extern "C" void am_gemm_sample(uint64_t elapsed, size_t scratch);
 extern "C" void am_activation(int reused, int glu);
 #endif
 
+namespace xsai {
+void quantize_prefill_rows(const float *, int8_t *, float *) noexcept;
+}
+
+#if defined(AM_XSAI) && defined(__riscv_vector)
+#include "kernel.hpp"
+#endif
+
 namespace ggml::xsai_backend {
 
 static_assert(QK8_0 == xsai::group_size && QK_MXFP4 == xsai::group_size);
@@ -247,6 +255,10 @@ bool ActivationCache::prepare(const ggml_tensor * product, bool glu) {
         const auto width = tensor ? rows * depth : depth;
         if (glu) {
             quantize_swiglu(input, width, codes.data(), scales.data());
+        } else if (!tensor && rows == 256 && depth == 1024 &&
+                   input->type == GGML_TYPE_F32 && ggml_is_contiguous(input)) {
+            xsai::quantize_prefill_rows(static_cast<const float *>(input->data),
+                                        codes.data(), scales.data());
         } else {
             for (int64_t offset = 0; offset < rows * depth; offset += width) {
                 if (xsai::quantize({static_cast<float *>(input->data) + offset, {1, width}},
@@ -335,6 +347,20 @@ bool ActivationCache::project_channel(ggml_tensor * const * products, int count,
     for (int index = 0; index < count; ++index) {
         trace_projection(products[index], route);
     }
+#ifdef AM_XSAI
+    if (!reuse) {
+        am_activation(false, glu);
+        for (int index = 1; index < count; ++index) {
+            am_activation(true, 0);
+        }
+    } else {
+        const int first = used ? 0 : 1;
+        for (int index = first; index < count; ++index) {
+            am_activation(true, 0);
+        }
+    }
+    used = true;
+#endif
     return true;
 }
 #endif
@@ -510,4 +536,18 @@ bool ggml_backend_xsai_bind_q8(ggml_tensor * product, ggml_tensor * codes,
     }
     *product = candidate;
     return true;
+}
+
+namespace xsai {
+void quantize_prefill_rows(const float *input, int8_t *codes, float *scales) noexcept {
+#if defined(AM_XSAI) && defined(__riscv_vector)
+    kernel::rvv::quantize_f32_i8(input, codes, scales, int64_t(256 * 1024), 1024);
+#else
+    for (int64_t row = 0; row < 256; ++row) {
+        quantize({input + row * 1024, {1, 1024}},
+                 {codes + row * 1024, {1, 1024}},
+                 {scales + row, {1}}, Format::q8_tensor);
+    }
+#endif
+}
 }

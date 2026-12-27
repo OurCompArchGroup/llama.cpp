@@ -23,6 +23,7 @@ void clear_weight_cache();
 struct ActivationCache {
     const ggml_tensor * source = nullptr;
     int format = 0;
+    bool used = false;
     xsai::memory::Allocation<int8_t> codes;
     xsai::memory::Allocation<float> scales;
 

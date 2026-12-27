@@ -4,6 +4,7 @@
 #include "matmul.hpp"
 #include "ops.hpp"
 
+#include <xsai/blas.hpp>
 #include <xsai/memory.h>
 #ifdef GGML_XSAI_PROJECTIONS
 #include <xsai/hardware.hpp>
@@ -14,6 +15,12 @@
 #include <new>
 
 namespace ggml::xsai_backend {
+
+#if defined(AM_XSAI) && defined(__riscv_vector)
+bool rotate_qk(ggml_tensor *, ggml_tensor *, ggml_tensor *);
+bool prepare_normalized(ggml_tensor *, ggml_tensor *, ActivationCache &, const float *);
+bool add_with_squares(ggml_tensor *, ggml_tensor *, ggml_tensor *, float *);
+#endif
 
 static constexpr size_t alignment = 64;
 
@@ -170,7 +177,15 @@ static bool shared_input(const ggml_cgraph * graph, int index) {
 }
 #endif
 
+#if defined(AM_XSAI) && defined(__riscv_vector)
+#include "kv-direct.inc"
+#endif
+
 static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
+#if defined(AM_XSAI) && defined(__riscv_vector)
+    ggml_tensor * pending_key = nullptr;
+    ggml_tensor * pending_value = nullptr;
+#endif
     const auto type = buffer_type(backend->device);
     for (int index = 0; index < ggml_graph_n_nodes(graph); ++index) {
         const auto * op = ggml_graph_node(graph, index);
@@ -188,6 +203,10 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
     }
 #ifdef GGML_XSAI_FUSED_Q8
     ActivationCache activation;
+#if defined(AM_XSAI) && defined(__riscv_vector)
+    float row_squares[256];
+    int squares_index = -1;
+#endif
 #endif
     for (int index = 0; index < ggml_graph_n_nodes(graph); ++index) {
         auto * op = ggml_graph_node(graph, index);
@@ -202,6 +221,48 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
         if (activation.source && !disjoint(op, activation.source)) {
             activation = {};
         }
+#if defined(AM_XSAI) && defined(__riscv_vector)
+        if (op->op == GGML_OP_ADD && index + 3 < graph->n_nodes && op->ne[0] == 1024 &&
+            op->ne[1] == 256 && ggml_nrows(op) == 256 && graph->use_counts &&
+            buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS && !activation.source) {
+            auto *norm = graph->nodes[index + 1];
+            auto *mul = graph->nodes[index + 2];
+            auto *next = graph->nodes[index + 3];
+            if (norm->op == GGML_OP_RMS_NORM && norm->src[0] == op &&
+                mul->op == GGML_OP_MUL && mul->src[0] == norm &&
+                next->op == GGML_OP_MUL_MAT && next->src[1] == mul &&
+                ggml_can_fuse(graph, index + 1, {GGML_OP_RMS_NORM, GGML_OP_MUL}) &&
+                add_with_squares(op, norm, mul, row_squares)) {
+                squares_index = index + 1;
+                continue;
+            }
+        }
+#endif
+#if defined(AM_XSAI) && defined(__riscv_vector)
+        if (op->op == GGML_OP_SET_ROWS && op->ne[0] == 1024 && op->ne[1] == 256) {
+            const bool value = op->src[0]->type == GGML_TYPE_F32;
+            auto & pending = value ? pending_value : pending_key;
+            if (op == pending) {
+                pending = nullptr;
+                ++(value ? direct_values : direct_keys);
+            } else if (!compute_op(op)) {
+                return GGML_STATUS_FAILED;
+            }
+#if AM_DENSE
+            if (!check_cache(op, value)) {
+                return GGML_STATUS_FAILED;
+            }
+#endif
+            continue;
+        }
+#else
+        if (op->op == GGML_OP_SET_ROWS && op->ne[0] == 1024 && op->ne[1] == 256) {
+            if (!compute_op(op)) {
+                return GGML_STATUS_FAILED;
+            }
+            continue;
+        }
+#endif
         if (scaled_prefill(op)) {
 #ifdef GGML_XSAI_PROJECTIONS
             if (channel_projection(op)) {
@@ -209,6 +270,21 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
                 const int last = index + count - 1;
                 const bool share = shared_input(graph, last);
                 if (count > 1 || share || activation.matches(op)) {
+#if defined(AM_XSAI) && defined(__riscv_vector)
+                    if ((kv_mode & 2) && !pending_value && count == 1 && share && activation.matches(op) &&
+                        op->ne[0] == 1024 && op->ne[1] == 256 && op->src[0]->ne[0] == 1024) {
+                        pending_value = cache_target(graph, index, true);
+                        if (pending_value) {
+                            if (!project_value(activation, op, pending_value)) {
+                                return GGML_STATUS_FAILED;
+                            }
+#if !AM_DENSE
+                            trace_projection(op, "gemm_q8_reuse");
+                            continue;
+#endif
+                        }
+                    }
+#endif
                     if (!activation.project_channel(graph->nodes + index, count, false)) {
                         GGML_LOG_ERROR("XSAI: channel projection failed at %s\n", op->name);
                         return GGML_STATUS_FAILED;
@@ -238,6 +314,30 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             }
         }
 #endif
+#if defined(AM_XSAI) && defined(__riscv_vector)
+        if (op->op == GGML_OP_RMS_NORM && index + 2 < graph->n_nodes &&
+            graph->nodes[index + 2]->op == GGML_OP_ROPE && graph->use_counts &&
+            ggml_can_fuse(graph, index, {GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE})) {
+            auto * mul = graph->nodes[index + 1];
+            auto * rope = graph->nodes[index + 2];
+#ifdef GGML_XSAI_FUSED_Q8
+            if (activation.source && (!disjoint(mul, activation.source) || !disjoint(rope, activation.source))) {
+                activation = {};
+            }
+#endif
+            if ((kv_mode & 1) && !pending_key && rope->ne[1] == 8) {
+                auto * target = cache_target(graph, index + 2, false);
+                if (target && disjoint(target, op->src[0]) && disjoint(target, mul->src[1])) {
+                    pending_key = target;
+                }
+            }
+            if (!(pending_key ? rotate_key(op, mul, rope, pending_key) : rotate_qk(op, mul, rope))) {
+                return GGML_STATUS_FAILED;
+            }
+            index += 2;
+            continue;
+        }
+#endif
         if (op->op == GGML_OP_RMS_NORM && graph->use_counts &&
             ggml_can_fuse(graph, index, {GGML_OP_RMS_NORM, GGML_OP_MUL})) {
             auto * mul = graph->nodes[index + 1];
@@ -248,6 +348,16 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
 #endif
             if (mul->src[0] == op && ggml_nelements(mul->src[1]) == op->ne[0] &&
                 !mul->view_src && mul->buffer->usage != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+#if defined(GGML_XSAI_FUSED_Q8) && defined(AM_XSAI) && defined(__riscv_vector)
+                auto *next = index + 2 < graph->n_nodes ? graph->nodes[index + 2] : nullptr;
+                if (!activation.source && next && next->src[1] == mul && channel_projection(next) &&
+                    disjoint(next, mul) &&
+                    (projection_count(graph, index + 2) > 1 || shared_input(graph, index + 2)) &&
+                    prepare_normalized(op, mul, activation, squares_index == index ? row_squares : nullptr)) {
+                    ++index;
+                    continue;
+                }
+#endif
                 if (!weighted_norm(op, mul)) {
                     return GGML_STATUS_FAILED;
                 }
@@ -296,6 +406,17 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
                 continue;
             }
         }
+#if defined(AM_XSAI) && defined(__riscv_vector)
+        if ((kv_mode & 1) && !pending_key && op->op == GGML_OP_ROPE && op->ne[1] == 8) {
+            pending_key = cache_target(graph, index, false);
+            if (pending_key) {
+                if (!rotate_key(nullptr, nullptr, op, pending_key)) {
+                    return GGML_STATUS_FAILED;
+                }
+                continue;
+            }
+        }
+#endif
         if (!(op->op == GGML_OP_MUL_MAT ? matmul(op) : compute_op(op))) {
             GGML_LOG_ERROR("XSAI: failed to execute %s (%s)\n", op->name, ggml_op_desc(op));
             return GGML_STATUS_FAILED;
@@ -306,7 +427,11 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
         }
 #endif
     }
+#if defined(AM_XSAI) && defined(__riscv_vector)
+    return pending_value || pending_key ? GGML_STATUS_FAILED : GGML_STATUS_SUCCESS;
+#else
     return GGML_STATUS_SUCCESS;
+#endif
 }
 
 static ggml_backend_t init_backend(ggml_backend_dev_t device, const char *) {

@@ -1,13 +1,25 @@
 #include "ops.hpp"
+#include "ggml-xsai.h"
 #include "ggml-impl.h"
 
 #include <xsai/blas.hpp>
 #include <xsai/memory/pool.hpp>
 #include <xsai/rvv/exp.hpp>
+#if defined(AM_XSAI) && defined(__riscv_vector)
+#include "matmul.hpp"
+#include <xsai/rvv/rope.hpp>
+#include "fixed.hpp"
+#include "residual.hpp"
+#endif
 
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+
+#if defined(AM_XSAI) && defined(__riscv_vector)
+extern "C" void encode_normalized(const float *, int8_t *, float *, uint32_t);
+extern "C" void am_activation(int, int);
+#endif
 
 namespace ggml::xsai_backend {
 
@@ -49,20 +61,65 @@ static bool supports_attention(const ggml_tensor * op) {
            op->ne[2] == query->ne[1] && op->ne[3] == query->ne[3];
 }
 
+#if defined(AM_XSAI) && defined(__riscv_vector)
+static bool supports_attention_bf16(const ggml_tensor * op) {
+    const auto * query = op->src[0];
+    const auto * key = op->src[1];
+    const auto * value = op->src[2];
+    const auto * mask = op->src[3];
+    const auto * sinks = op->src[4];
+    const float bias = ggml_get_op_params_f32(op, 1);
+    const float softcap = ggml_get_op_params_f32(op, 2);
+    if (!attention_input(query, GGML_TYPE_BF16) || !attention_input(key, GGML_TYPE_BF16) ||
+        !attention_input(value, GGML_TYPE_BF16) || !std::isfinite(ggml_get_op_params_f32(op, 0)) ||
+        !std::isfinite(bias) || bias < 0 || (bias > 0 && !mask) || !std::isfinite(softcap) || softcap < 0) {
+        return false;
+    }
+    if (!mask || !compact(mask, GGML_TYPE_F16) || mask->ne[0] != 256 || mask->ne[1] != 256 ||
+        mask->ne[2] != 1 || mask->ne[3] != 1 || op->ne[3] != 1 || op->ne[0] != 128 ||
+        op->ne[1] != 16 || op->ne[2] != 256 || sinks || bias != 0 || softcap != 0) {
+        return false;
+    }
+    return query->ne[0] == key->ne[0] && key->ne[1] == value->ne[1] &&
+           key->ne[2] == value->ne[2] && query->ne[2] % key->ne[2] == 0 &&
+           query->ne[3] == key->ne[3] && key->ne[3] == value->ne[3] &&
+           op->ne[0] == value->ne[0] && op->ne[1] == query->ne[2] &&
+           op->ne[2] == query->ne[1] && op->ne[3] == query->ne[3];
+}
+#endif
+
 bool supports_op(const ggml_tensor * op) {
     if (op->op == GGML_OP_SET_ROWS) {
         const auto * rows = op->src[0];
         const auto * ids = op->src[1];
-        return compact(op, GGML_TYPE_F16) && compact(rows, GGML_TYPE_F32) && compact(ids, GGML_TYPE_I64) &&
+        return (compact(op, GGML_TYPE_F16) || compact(op, GGML_TYPE_BF16)) &&
+               (compact(rows, GGML_TYPE_F32) || compact(rows, GGML_TYPE_BF16)) &&
+               compact(ids, GGML_TYPE_I64) &&
                op->view_src && op->src[2] && op->ne[2] == 1 && op->ne[3] == 1 &&
                rows->ne[0] == op->ne[0] && rows->ne[2] == 1 && rows->ne[3] == 1 &&
                ids->ne[0] == rows->ne[1] && ggml_nrows(ids) == 1;
     }
+#if defined(AM_XSAI) && defined(__riscv_vector)
+    if (op->op == GGML_OP_ROPE) {
+        return compact(op, GGML_TYPE_BF16) && compact(op->src[0], GGML_TYPE_F32) &&
+               compact(op->src[1], GGML_TYPE_I32) && op->ne[0] == 128 && op->ne[2] == 256 &&
+               op->ne[3] == 1 && (op->ne[1] == 8 || op->ne[1] == 16) &&
+               ggml_nelements(op->src[1]) == 256 && !op->src[2] && op->op_params[1] == 128 &&
+               op->op_params[2] == GGML_ROPE_TYPE_NEOX && ggml_get_op_params_f32(op, 7) == 0;
+    }
+#endif
     if (!compact(op, GGML_TYPE_F32)) {
         return false;
     }
     if (op->op == GGML_OP_FLASH_ATTN_EXT) {
-        return supports_attention(op);
+        if (supports_attention(op)) {
+            return true;
+        }
+#if defined(AM_XSAI) && defined(__riscv_vector)
+        return supports_attention_bf16(op);
+#else
+        return false;
+#endif
     }
     const auto matches = [&](const ggml_tensor * src) {
         return compact(src, GGML_TYPE_F32) && ggml_are_same_shape(src, op);
@@ -145,7 +202,34 @@ static TensorView attention_head(const ggml_tensor * tensor, int64_t head, bool 
             {span, span, pitch, 1}};
 }
 
+#if defined(AM_XSAI) && defined(__riscv_vector)
+static bool attention_bf16(ggml_tensor * op) {
+    const auto * mask = op->src[3];
+    if (!mask || mask->ne[0] != 256 || mask->ne[1] != 256 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        op->ne[3] != 1 || op->ne[0] != 128 || op->ne[1] != 16 || op->ne[2] != 256 || op->src[4] ||
+        ggml_get_op_params_f32(op, 1) != 0 || ggml_get_op_params_f32(op, 2) != 0) {
+        return false;
+    }
+    const auto view = [](const ggml_tensor * tensor) {
+        GGML_ASSERT(tensor->type == GGML_TYPE_BF16 && tensor->nb[0] == 2);
+        return TensorView(tensor->data, {1, tensor->ne[2], tensor->ne[1], tensor->ne[0]}, xsai::DType::bf16(),
+                          {tensor->nb[3] / 2, tensor->nb[2] / 2, tensor->nb[1] / 2, 1});
+    };
+    xsai::AttentionOptions options;
+    options.backend = xsai::Backend::ame;
+    options.scale = ggml_get_op_params_f32(op, 0);
+    options.mask = {mask->data, {1, 1, 256, 256}, xsai::DType::fp16()};
+    TensorView output(op->data, {1, 16, 256, 128}, xsai::DType::fp32(), {524288, 128, 2048, 1});
+    return xsai::attention(view(op->src[0]), view(op->src[1]), view(op->src[2]), output, options) == Status::success;
+}
+#endif
+
 static bool attention(ggml_tensor * op) {
+#if defined(AM_XSAI) && defined(__riscv_vector)
+    if (op->src[0]->type == GGML_TYPE_BF16) {
+        return attention_bf16(op);
+    }
+#endif
     const auto direct = [](const ggml_tensor * tensor) {
         return tensor->nb[1] % tensor->nb[0] == 0 && tensor->nb[1] / tensor->nb[0] >= size_t(tensor->ne[0]);
     };
@@ -258,15 +342,107 @@ static bool normalize(ggml_tensor * op, const TensorView & input, const TensorVi
     return true;
 }
 
+#ifndef __riscv_vector
+static float swiglu_value(float gate, float up) {
+    return gate / (1.f + std::exp(-gate)) * up;
+}
+#endif
+
+}
+
+#if defined(AM_XSAI) && defined(__riscv_vector)
+#include "normloop/pair.hpp"
+#include "normloop/batch.hpp"
+#endif
+
+namespace ggml::xsai_backend {
+
 bool weighted_norm(ggml_tensor * norm, ggml_tensor * mul) {
+#if defined(AM_XSAI) && defined(__riscv_vector)
+    if (batch_eligible(norm, mul)) {
+        return batch_rms(norm, mul);
+    }
+#endif
     const xsai::Shape shape{ggml_nrows(norm), norm->ne[0]};
     return normalize(norm, {norm->src[0]->data, shape, xsai::DType::fp32()},
                      {mul->data, shape, xsai::DType::fp32()}, static_cast<float *>(mul->src[1]->data));
 }
 
-#ifndef __riscv_vector
-static float swiglu_value(float gate, float up) {
-    return gate / (1.f + std::exp(-gate)) * up;
+#if defined(AM_XSAI) && defined(__riscv_vector)
+static void normalize_encode(const float *input, const float *weight, float *output, float epsilon,
+                             int8_t *codes, float *scales, const float *sums) {
+    constexpr size_t width = 1024;
+    constexpr size_t lanes = 32;
+    float top_sum;
+    volatile float bottom_sum;
+    if (sums) {
+        top_sum = sums[0];
+        bottom_sum = sums[1];
+    } else {
+        const auto first = __riscv_vle32_v_f32m8(input, lanes);
+        const auto second = __riscv_vle32_v_f32m8(input + width, lanes);
+        auto top = __riscv_vfmul_vv_f32m8(first, first, lanes);
+        auto bottom = __riscv_vfmul_vv_f32m8(second, second, lanes);
+    #pragma clang loop unroll(disable)
+        for (size_t offset = lanes; offset < width; offset += lanes) {
+            const auto left = __riscv_vle32_v_f32m8(input + offset, lanes);
+            const auto right = __riscv_vle32_v_f32m8(input + width + offset, lanes);
+            top = __riscv_vfmacc_vv_f32m8(top, left, left, lanes);
+            bottom = __riscv_vfmacc_vv_f32m8(bottom, right, right, lanes);
+        }
+        const auto reduce = [](vfloat32m8_t squares) {
+            const auto zero = __riscv_vfmv_v_f_f32m1(0.f, 1);
+            const auto sum = __riscv_vfredusum_vs_f32m8_f32m1(squares, zero, lanes);
+            return __riscv_vfmv_f_s_f32m1_f32(sum);
+        };
+        top_sum = reduce(top);
+        bottom_sum = reduce(bottom);
+    }
+    const float upper = 1.f / __builtin_sqrtf(top_sum / 1024.f + epsilon);
+    const float lower = 1.f / __builtin_sqrtf(bottom_sum / 1024.f + epsilon);
+#include "store.inc"
+
+bool add_with_squares(ggml_tensor *op, ggml_tensor *norm, ggml_tensor *mul, float *sums) {
+    if (!batch_eligible(norm, mul) || !disjoint(op, mul->src[1])) {
+        return false;
+    }
+    for (const auto *input : {op->src[0], op->src[1]}) {
+        if (!compact(input, GGML_TYPE_F32) || !input->data || !ggml_are_same_shape(input, op) ||
+            (op->data != input->data && !disjoint(op, input))) {
+            return false;
+        }
+    }
+    return residual_squares(static_cast<const float *>(op->src[0]->data),
+                            static_cast<const float *>(op->src[1]->data),
+                            static_cast<float *>(op->data), sums);
+}
+
+bool prepare_normalized(ggml_tensor *norm, ggml_tensor *mul, ActivationCache &activation, const float *sums) {
+    if (!batch_eligible(norm, mul) || mul->ne[1] != 256 || __riscv_vsetvlmax_e32m8() != 32 ||
+        __builtin_flt_rounds() != 1) {
+        return false;
+    }
+    xsai::memory::Pool pool;
+    auto codes = pool.allocate<int8_t>(256 * 1024);
+    auto scales = pool.allocate<float>(256);
+    if (!codes || !scales) {
+        return false;
+    }
+    const auto *src = static_cast<const float *>(norm->src[0]->data);
+    const auto *weight = static_cast<const float *>(mul->src[1]->data);
+    auto *dst = static_cast<float *>(mul->data);
+    const auto epsilon = ggml_get_op_params_f32(norm, 0);
+    for (int offset = 0; offset < 256 * 1024; offset += 2048) {
+        normalize_encode(src + offset, weight, dst + offset, epsilon, codes.data() + offset,
+                         scales.data() + offset / 1024, sums ? sums + offset / 1024 : nullptr);
+    }
+    activation.codes = std::move(codes);
+    activation.scales = std::move(scales);
+    activation.source = mul;
+    activation.format = GGML_XSAI_Q8_CHANNEL;
+    activation.used = false;
+    am_activation(0, 0);
+    return true;
 }
 #endif
 
@@ -370,6 +546,87 @@ static bool rope(ggml_tensor * op) {
     return true;
 }
 
+#if defined(AM_XSAI) && defined(__riscv_vector)
+bool rotate_qk(ggml_tensor * norm, ggml_tensor * mul, ggml_tensor * rope) {
+    if (norm && (mul->src[0] != norm || rope->src[0] != mul || ggml_nelements(mul->src[1]) != 128 ||
+        !ggml_are_same_shape(norm, rope) || !ggml_is_contiguous(norm->src[0]))) {
+        return false;
+    }
+    static struct {
+        float base, scale, magnitude;
+        int32_t positions[256];
+        float cosine[256][64], sine[256][64];
+    } table;
+    const auto * positions = static_cast<const int32_t *>(rope->src[1]->data);
+    const auto base = ggml_get_op_params_f32(rope, 5);
+    const auto scale = ggml_get_op_params_f32(rope, 6);
+    const auto magnitude = ggml_get_op_params_f32(rope, 8);
+    if (!(base > 0)) {
+        return false;
+    }
+    unsigned changed = 0;
+    for (int token = 0; token < 256; ++token) {
+        changed |= unsigned(positions[token]) ^ unsigned(table.positions[token]);
+    }
+    if (base != table.base || scale != table.scale || magnitude != table.magnitude || changed) {
+        table.base = base;
+        table.scale = scale;
+        table.magnitude = magnitude;
+        std::memcpy(table.positions, positions, sizeof table.positions);
+        const auto step = std::pow(base, -1.f / 64);
+        for (int token = 0; token < 256; ++token) {
+            float angle = positions[token];
+            for (int lane = 0; lane < 64; ++lane) {
+                table.cosine[token][lane] = std::cos(angle * scale) * magnitude;
+                table.sine[token][lane] = std::sin(angle * scale) * magnitude;
+                angle *= step;
+            }
+        }
+    }
+    auto * dst = static_cast<uint16_t *>(rope->data);
+    const auto * input = norm ? norm->src[0] : rope->src[0];
+    auto * src = static_cast<const float *>(input->data);
+    auto * gamma = norm ? static_cast<const float *>(mul->src[1]->data) : nullptr;
+    auto heads = rope->ne[1];
+    xsai::memory::Allocation<uint16_t> temporary;
+    const auto overlaps = [rope](const ggml_tensor * tensor) {
+        const auto left = reinterpret_cast<uintptr_t>(tensor->data);
+        const auto right = reinterpret_cast<uintptr_t>(rope->data);
+        return left < right + ggml_nbytes(rope) && right < left + ggml_nbytes(tensor);
+    };
+    const bool compress = norm && heads == 16 && input->data == rope->data &&
+                          input->type == GGML_TYPE_F32 && rope->type == GGML_TYPE_BF16 &&
+                          ggml_is_contiguous(rope) && ggml_nelements(input) == 256 * 16 * 128 &&
+                          ggml_are_same_shape(input, rope) && !overlaps(mul->src[1]);
+    if (overlaps(input) || (norm && overlaps(mul->src[1]))) {
+        temporary = xsai::memory::Pool{}.allocate<uint16_t>(compress ? 16 * 128 : ggml_nelements(rope));
+        if (!temporary) {
+            return false;
+        }
+        if (!compress) {
+            dst = temporary.data();
+        }
+    }
+    for (int token = 0; token < 256; ++token) {
+        const auto offset = token * heads * 128;
+        if (!norm) {
+            for (int head = 0; head < heads; ++head) {
+                const auto base = offset + head * 128;
+                xsai::rvv::rope_split(src + base, table.cosine[token], table.sine[token], dst + base, 64);
+            }
+            continue;
+        }
+        auto * output = compress && token == 0 ? temporary.data() : dst + offset;
+        xsai::rvv::fixed_normalize(src + offset, gamma, ggml_get_op_params_f32(norm, 0),
+                                   table.cosine[token], table.sine[token], output, heads, 64);
+    }
+    if (temporary) {
+        std::memcpy(rope->data, temporary.data(), compress ? 16 * 128 * sizeof(uint16_t) : ggml_nbytes(rope));
+    }
+    return true;
+}
+#endif
+
 bool compute_op(ggml_tensor * op) {
     if (op->op == GGML_OP_SET_ROWS) {
         const auto * ids = static_cast<const int64_t *>(op->src[1]->data);
@@ -380,12 +637,26 @@ bool compute_op(ggml_tensor * op) {
             }
         }
         for (int64_t row = 0; row < op->src[0]->ne[1]; ++row) {
-            ggml_fp32_to_fp16_row(static_cast<float *>(op->src[0]->data) + row * width,
-                                  static_cast<ggml_fp16_t *>(op->data) + ids[row] * width, width);
+            auto * dst = static_cast<uint16_t *>(op->data) + ids[row] * width;
+            if (op->src[0]->type == GGML_TYPE_BF16) {
+                std::memcpy(dst, static_cast<const uint16_t *>(op->src[0]->data) + row * width, width * 2);
+            } else {
+#if defined(AM_XSAI) && defined(__riscv_vector)
+                xsai::rvv::store_bf16(dst, static_cast<const float *>(op->src[0]->data) + row * width, width);
+#else
+                ggml_fp32_to_fp16_row(static_cast<float *>(op->src[0]->data) + row * width,
+                                      static_cast<ggml_fp16_t *>(op->data) + ids[row] * width, width);
+#endif
+            }
         }
         return true;
     }
     if (op->op == GGML_OP_ROPE) {
+#if defined(AM_XSAI) && defined(__riscv_vector)
+        if (op->type == GGML_TYPE_BF16) {
+            return rotate_qk(nullptr, nullptr, op);
+        }
+#endif
         return rope(op);
     }
     if (op->op == GGML_OP_GLU) {

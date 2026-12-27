@@ -1206,6 +1206,57 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
 
+#if defined(GGML_XSAI_PROJECTIONS)
+            if (!need_new_split && node_backend_id == cur_backend_id && split->n_inputs > 0 &&
+                node->op == GGML_OP_RMS_NORM && i + 2 < graph->n_nodes &&
+                graph->nodes[i + 1]->op == GGML_OP_MUL && graph->nodes[i + 1]->src[0] == node &&
+                graph->nodes[i + 2]->op == GGML_OP_MUL_MAT &&
+                graph->nodes[i + 2]->src[1] == graph->nodes[i + 1] &&
+                strcmp(ggml_backend_name(sched->backends[cur_backend_id]), "XSAI") == 0) {
+                size_t pending[GGML_SCHED_MAX_SPLIT_INPUTS];
+                int count = 0;
+                for (int pos = i; pos < graph->n_nodes && pos - i < 32; ++pos) {
+                    auto * next = graph->nodes[pos];
+                    if (ggml_is_view_op(next->op)) {
+                        continue;
+                    }
+                    if (tensor_backend_id(next) != cur_backend_id ||
+                        (pos != i && next->op == GGML_OP_RMS_NORM && pos + 2 < graph->n_nodes &&
+                         graph->nodes[pos + 2]->op == GGML_OP_MUL_MAT)) {
+                        break;
+                    }
+                    for (auto * input : next->src) {
+                        if (!input) {
+                            continue;
+                        }
+                        const size_t key = hash_id(input);
+                        if (sched->hv_tensor_backend_ids[key] == cur_backend_id ||
+                            tensor_id_copy(key, cur_backend_id, 0) ||
+                            ggml_backend_sched_buffer_supported(sched, input, cur_backend_id)) {
+                            continue;
+                        }
+                        int slot = 0;
+                        while (slot < count && pending[slot] != key) {
+                            ++slot;
+                        }
+                        if (slot == count) {
+                            if (count == GGML_SCHED_MAX_SPLIT_INPUTS) {
+                                ++count;
+                                break;
+                            }
+                            pending[count++] = key;
+                        }
+                    }
+                    if (count > GGML_SCHED_MAX_SPLIT_INPUTS) {
+                        break;
+                    }
+                    if (next->op == GGML_OP_ADD) {
+                        need_new_split = split->n_inputs + count > GGML_SCHED_MAX_SPLIT_INPUTS;
+                        break;
+                    }
+                }
+            }
+#endif
             if (node_backend_id != cur_backend_id || need_new_split) {
                 split->i_end = i;
                 i_split++;
