@@ -47,7 +47,6 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         ggml-cpu/vec.cpp
         ggml-cpu/ops.h
         ggml-cpu/ops.cpp
-        ggml-cpu/xsai_alloc.c
         )
 
     target_compile_features(${GGML_CPU_NAME} PRIVATE c_std_11 cxx_std_17)
@@ -97,11 +96,6 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
         target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_CPU_HBM)
 
         target_link_libraries(${GGML_CPU_NAME} PUBLIC memkind)
-    endif()
-
-    if (GGML_XSAI_ALLOC)
-        find_package(Threads REQUIRED)
-        target_link_libraries(${GGML_CPU_NAME} PRIVATE Threads::Threads)
     endif()
 
     if (GGML_SYSTEM_ARCH STREQUAL "ARM")
@@ -459,21 +453,6 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 ggml-cpu/spacemit/ime_kernels.h
             )
         endif()
-        if (GGML_RV_AME)
-            message(STATUS "RISC-V AME (Matrix Multiply Accelerate) enabled")
-            target_compile_definitions(${GGML_CPU_NAME} PRIVATE GGML_USE_RV_AME)
-            list(APPEND GGML_CPU_SOURCES
-                ggml-cpu/arch/riscv/ame/ame_gemm_tile_i8_i32_bT.c
-                ggml-cpu/arch/riscv/ame/ame_gemm_tile_bf16_fp32_bT.c
-                ggml-cpu/arch/riscv/ame/ame-flash-attn.cpp
-                ggml-cpu/arch/riscv/ame/ame-flash-attn.h
-                ggml-cpu/arch/riscv/ame/ame-matmul.c
-                ggml-cpu/arch/riscv/ame/ame-helper.c
-                ggml-cpu/arch/riscv/ame/ame-backend.cpp
-                ggml-cpu/arch/riscv/ame/ame-backend.h
-                ggml-cpu/arch/riscv/ame/ame.h
-            )
-        endif()
         if(NOT GGML_CPU_ALL_VARIANTS)
             set(MARCH_STR "rv64g")
             if (GGML_RV_ZFH)
@@ -490,9 +469,6 @@ function(ggml_add_cpu_backend_variant_impl tag_name)
                 if (GGML_RV_ZVFBFWMA)
                     string(APPEND MARCH_STR "_zvfbfwma")
                 endif()
-            endif()
-            if (GGML_RV_AME)
-                string(APPEND MARCH_STR "_zames_zmasync_zvl128b")
             endif()
             if (GGML_RV_ZICBOP)
                 string(APPEND MARCH_STR "_zicbop")

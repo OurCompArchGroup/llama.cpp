@@ -22,14 +22,6 @@
 #    include "spacemit/ime.h"
 #endif
 
-#ifdef GGML_USE_RV_AME
-#    include "arch/riscv/ame/ame-backend.h"
-#endif
-
-#ifdef GGML_XSAI_ALLOC
-#    include "xsai_alloc.h"
-#endif
-
 #if defined(_WIN32)
 #    define WIN32_LEAN_AND_MEAN
 #    ifndef NOMINMAX
@@ -60,12 +52,6 @@ std::vector<ggml_backend_buffer_type_t> & ggml_backend_cpu_get_extra_buffer_type
 #ifdef GGML_USE_CPU_RISCV64_SPACEMIT
         if (ggml_backend_cpu_riscv64_spacemit_buffer_type()) {
             bufts.push_back(ggml_backend_cpu_riscv64_spacemit_buffer_type());
-        }
-#endif
-
-#ifdef GGML_USE_RV_AME
-        if (ggml_backend_cpu_riscv_ame_buffer_type()) {
-            bufts.push_back(ggml_backend_cpu_riscv_ame_buffer_type());
         }
 #endif
 
@@ -129,11 +115,7 @@ static const char * ggml_backend_cpu_get_name(ggml_backend_t backend) {
 
 static void ggml_backend_cpu_free(ggml_backend_t backend) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
-#ifdef GGML_XSAI_ALLOC
-    xsai_free(cpu_ctx->work_data);
-#else
     delete[] cpu_ctx->work_data;
-#endif
     delete cpu_ctx;
     delete backend;
 }
@@ -152,11 +134,7 @@ static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend
     cpu_plan->cgraph = *cgraph; // FIXME: deep copy
 
     if (cpu_plan->cplan.work_size > 0) {
-#ifdef GGML_XSAI_ALLOC
-        cpu_plan->cplan.work_data = (uint8_t *)xsai_malloc(cpu_plan->cplan.work_size);
-#else
         cpu_plan->cplan.work_data = new uint8_t[cpu_plan->cplan.work_size];
-#endif
         if (cpu_plan->cplan.work_data == NULL) {
             delete cpu_plan;
             return NULL;
@@ -172,11 +150,7 @@ static ggml_backend_graph_plan_t ggml_backend_cpu_graph_plan_create(ggml_backend
 static void ggml_backend_cpu_graph_plan_free(ggml_backend_t backend, ggml_backend_graph_plan_t plan) {
     struct ggml_backend_plan_cpu * cpu_plan = (struct ggml_backend_plan_cpu *)plan;
 
-#ifdef GGML_XSAI_ALLOC
-    xsai_free(cpu_plan->cplan.work_data);
-#else
     delete[] cpu_plan->cplan.work_data;
-#endif
     delete cpu_plan;
 
     GGML_UNUSED(backend);
@@ -196,13 +170,8 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     struct ggml_cplan cplan = ggml_graph_plan(cgraph, cpu_ctx->n_threads, cpu_ctx->threadpool);
 
     if (cpu_ctx->work_size < cplan.work_size) {
-#ifdef GGML_XSAI_ALLOC
-        xsai_free(cpu_ctx->work_data);
-        cpu_ctx->work_data = (uint8_t *)xsai_malloc(cplan.work_size);
-#else
         delete[] cpu_ctx->work_data;
         cpu_ctx->work_data = new uint8_t[cplan.work_size];
-#endif
         if (cpu_ctx->work_data == NULL) {
             cpu_ctx->work_size = 0;
             return GGML_STATUS_ALLOC_FAILED;
@@ -466,8 +435,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
                 op->type != GGML_TYPE_IQ2_S   &&
                 op->type != GGML_TYPE_IQ1_S   &&
                 op->type != GGML_TYPE_IQ1_M; // missing type_traits.from_float
-        case GGML_OP_MUL_MAT:
-            return src1->type == GGML_TYPE_F32 || src1->type == ggml_get_type_traits_cpu(src0->type)->vec_dot_type;
+        case GGML_OP_MUL_MAT: {
+            const auto * traits = ggml_get_type_traits_cpu(src0->type);
+            return traits->vec_dot && (src1->type == GGML_TYPE_F32 || src1->type == traits->vec_dot_type);
+        }
         case GGML_OP_SOFT_MAX_BACK: {
             if (op->src[0]->type != GGML_TYPE_F32 || op->src[1]->type != GGML_TYPE_F32) {
                 return false;

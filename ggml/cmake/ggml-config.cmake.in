@@ -32,6 +32,11 @@ if (NOT GGML_SHARED_LIB)
         list(APPEND GGML_CPU_INTERFACE_LINK_LIBRARIES memkind)
     endif()
 
+    if (GGML_XSAI)
+        find_dependency(xsai-blas CONFIG)
+        list(APPEND GGML_XSAI_INTERFACE_LINK_LIBRARIES $<LINK_ONLY:xsai-blas::xsai-blas>)
+    endif()
+
     if (GGML_BLAS)
         find_dependency(BLAS)
         list(APPEND GGML_BLAS_INTERFACE_LINK_LIBRARIES ${BLAS_LIBRARIES})
