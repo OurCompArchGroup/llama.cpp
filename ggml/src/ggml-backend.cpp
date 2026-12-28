@@ -27,13 +27,6 @@
 #include <sys/sysctl.h>
 #endif
 
-#if defined(__GNUC__)
-extern "C" {
-void ggml_ame_host_buffer_on_write(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, size_t offset, size_t size) __attribute__((weak));
-void ggml_ame_host_buffer_on_free(ggml_backend_buffer_t buffer) __attribute__((weak));
-}
-#endif
-
 // backend buffer type
 
 const char * ggml_backend_buft_name(ggml_backend_buffer_type_t buft) {
@@ -1213,6 +1206,57 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 }
             }
 
+#if defined(GGML_XSAI_PROJECTIONS)
+            if (!need_new_split && node_backend_id == cur_backend_id && split->n_inputs > 0 &&
+                node->op == GGML_OP_RMS_NORM && i + 2 < graph->n_nodes &&
+                graph->nodes[i + 1]->op == GGML_OP_MUL && graph->nodes[i + 1]->src[0] == node &&
+                graph->nodes[i + 2]->op == GGML_OP_MUL_MAT &&
+                graph->nodes[i + 2]->src[1] == graph->nodes[i + 1] &&
+                strcmp(ggml_backend_name(sched->backends[cur_backend_id]), "XSAI") == 0) {
+                size_t pending[GGML_SCHED_MAX_SPLIT_INPUTS];
+                int count = 0;
+                for (int pos = i; pos < graph->n_nodes && pos - i < 32; ++pos) {
+                    auto * next = graph->nodes[pos];
+                    if (ggml_is_view_op(next->op)) {
+                        continue;
+                    }
+                    if (tensor_backend_id(next) != cur_backend_id ||
+                        (pos != i && next->op == GGML_OP_RMS_NORM && pos + 2 < graph->n_nodes &&
+                         graph->nodes[pos + 2]->op == GGML_OP_MUL_MAT)) {
+                        break;
+                    }
+                    for (auto * input : next->src) {
+                        if (!input) {
+                            continue;
+                        }
+                        const size_t key = hash_id(input);
+                        if (sched->hv_tensor_backend_ids[key] == cur_backend_id ||
+                            tensor_id_copy(key, cur_backend_id, 0) ||
+                            ggml_backend_sched_buffer_supported(sched, input, cur_backend_id)) {
+                            continue;
+                        }
+                        int slot = 0;
+                        while (slot < count && pending[slot] != key) {
+                            ++slot;
+                        }
+                        if (slot == count) {
+                            if (count == GGML_SCHED_MAX_SPLIT_INPUTS) {
+                                ++count;
+                                break;
+                            }
+                            pending[count++] = key;
+                        }
+                    }
+                    if (count > GGML_SCHED_MAX_SPLIT_INPUTS) {
+                        break;
+                    }
+                    if (next->op == GGML_OP_ADD) {
+                        need_new_split = split->n_inputs + count > GGML_SCHED_MAX_SPLIT_INPUTS;
+                        break;
+                    }
+                }
+            }
+#endif
             if (node_backend_id != cur_backend_id || need_new_split) {
                 split->i_end = i;
                 i_split++;
@@ -2131,11 +2175,6 @@ static void * ggml_backend_cpu_buffer_get_base(ggml_backend_buffer_t buffer) {
 
 static void ggml_backend_cpu_buffer_free_buffer(ggml_backend_buffer_t buffer) {
     GGML_ASSERT(buffer);
-#if defined(__GNUC__)
-    if (ggml_ame_host_buffer_on_free) {
-        ggml_ame_host_buffer_on_free(buffer);
-    }
-#endif
     ggml_aligned_free(buffer->context, buffer->size);
 }
 
@@ -2143,26 +2182,14 @@ static void ggml_backend_cpu_buffer_memset_tensor(ggml_backend_buffer_t buffer, 
     GGML_ASSERT(tensor);
     memset((char *)tensor->data + offset, value, size);
 
-#if defined(__GNUC__)
-    if (ggml_ame_host_buffer_on_write && size != 0) {
-        ggml_ame_host_buffer_on_write(buffer, tensor, offset, size);
-    }
-#else
     GGML_UNUSED(buffer);
-#endif
 }
 
 static void ggml_backend_cpu_buffer_set_tensor(ggml_backend_buffer_t buffer, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
     GGML_ASSERT(tensor);
     memcpy((char *)tensor->data + offset, data, size);
 
-#if defined(__GNUC__)
-    if (ggml_ame_host_buffer_on_write && size != 0) {
-        ggml_ame_host_buffer_on_write(buffer, tensor, offset, size);
-    }
-#else
     GGML_UNUSED(buffer);
-#endif
 }
 
 static void ggml_backend_cpu_buffer_get_tensor(ggml_backend_buffer_t buffer, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
@@ -2186,11 +2213,6 @@ static bool ggml_backend_cpu_buffer_cpy_tensor(ggml_backend_buffer_t buffer, con
 static void ggml_backend_cpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
     GGML_ASSERT(buffer);
     memset(buffer->context, value, buffer->size);
-#if defined(__GNUC__)
-    if (ggml_ame_host_buffer_on_write && buffer->size != 0) {
-        ggml_ame_host_buffer_on_write(buffer, nullptr, 0, buffer->size);
-    }
-#endif
 }
 
 static const struct ggml_backend_buffer_i ggml_backend_cpu_buffer_i = {

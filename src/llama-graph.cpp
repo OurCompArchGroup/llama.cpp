@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "llama-model.h"
 
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -768,6 +769,7 @@ void llm_graph_result::set_params(const llm_graph_params & params) {
 
 llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     arch             (params.arch),
+    weight_owner     (params.model),
     hparams          (params.hparams),
     cparams          (params.cparams),
     ubatch           (params.ubatch),
@@ -826,6 +828,9 @@ ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
           ggml_tensor * cur) const {
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
+    if (w->type == GGML_TYPE_I8 && weight_owner) {
+        weight_owner->bind_q8(res);
+    }
 
     for (const auto & lora : *loras) {
         llama_adapter_lora_weight * lw = lora.first->get_weight(w);

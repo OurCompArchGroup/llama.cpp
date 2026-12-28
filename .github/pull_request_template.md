@@ -1,1 +1,8 @@
-*Make sure to read the [contributing guidelines](https://github.com/ggml-org/llama.cpp/blob/master/CONTRIBUTING.md) before submitting a PR*
+<!-- See https://github.com/OurCompArchGroup/llama.cpp/blob/feat/ame-matmul-opt/CONTRIBUTING.md -->
+## Summary
+
+<!-- Describe the change, related issues and any material use of AI. -->
+
+## Validation
+
+<!-- List tests, results and remaining gaps. -->

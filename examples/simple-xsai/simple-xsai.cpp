@@ -9,11 +9,7 @@
 //     RTL checkpointing and SimPoint workflows can work as before
 
 #include "llama.h"
-#include "simple-xsai-params.h"
-
-#ifdef GGML_XSAI_ALLOC
-#    include "xsai_alloc.h"
-#endif
+#include "ggml-backend.h"
 
 #include <cinttypes>
 #include <cstdio>
@@ -150,20 +146,43 @@ static bool layer_hash_cb(struct ggml_tensor * t, bool ask, void * /*user_data*/
 
 static void print_usage(const char * prog) {
     fprintf(stderr,
-        "\nUsage: %s -m model.gguf [-n n_predict] [prompt]\n\n",
+        "\nUsage: %s -m model.gguf [-n n_predict] [--nemu-profile] [prompt]\n"
+        "       %s --diagnose\n\n",
+        prog,
         prog);
+}
+
+static void print_diagnose(const char * prog) {
+    ggml_backend_load_all();
+
+    fprintf(stderr, "XSAI runtime diagnostics\n");
+    fprintf(stderr, "  executable : %s\n", prog);
+    fprintf(stderr, "  runtime    : %s\n", llama_print_system_info());
+    fprintf(stderr, "  devices    :\n");
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        fprintf(stderr, "    [%zu] %s (%s)\n", i,
+                ggml_backend_dev_name(dev), ggml_backend_dev_description(dev));
+    }
+    fprintf(stderr, "  XSAI device: %s\n", ggml_backend_dev_by_name("XSAI") ? "available" : "unavailable");
 }
 
 int main(int argc, char ** argv) {
     std::string model_path;
     std::string prompt    = "Hello my name is";
     int         n_predict = 32;
+    bool        diagnose  = false;
+    bool        profile   = false;
 
     // ---- argument parsing ----
     {
         int i = 1;
         for (; i < argc; i++) {
-            if (strcmp(argv[i], "-m") == 0) {
+            if (strcmp(argv[i], "--diagnose") == 0) {
+                diagnose = true;
+            } else if (strcmp(argv[i], "--nemu-profile") == 0) {
+                profile = true;
+            } else if (strcmp(argv[i], "-m") == 0) {
                 if (i + 1 < argc) { model_path = argv[++i]; }
                 else              { print_usage(argv[0]); return 1; }
             } else if (strcmp(argv[i], "-n") == 0) {
@@ -175,6 +194,10 @@ int main(int argc, char ** argv) {
                 break; // remainder is the prompt
             }
         }
+        if (diagnose) {
+            print_diagnose(argv[0]);
+            return 0;
+        }
         if (model_path.empty()) { print_usage(argv[0]); return 1; }
         if (i < argc) {
             prompt = argv[i++];
@@ -185,9 +208,10 @@ int main(int argc, char ** argv) {
     ggml_backend_load_all();
 
     // ---- load model (timed) ----
-    llama_model_xsai_parms model_xsai_parms = llama_model_xsai_default_parms();
-
-    llama_model_params model_params = to_llama_model_params(model_xsai_parms);
+    auto model_params = llama_model_default_params();
+    model_params.n_gpu_layers = 0;
+    model_params.use_mmap = false;
+    model_params.use_mlock = true;
 
     const uint64_t cy_load_start = read_cycle();
     llama_model * model = llama_model_load_from_file(model_path.c_str(), model_params);
@@ -211,12 +235,12 @@ int main(int argc, char ** argv) {
     }
 
     // ---- context ----
-    llama_context_xsai_parms ctx_xsai_parms = llama_context_xsai_default_parms();
-    ctx_xsai_parms.n_ctx   = n_prompt + n_predict - 1;
-    ctx_xsai_parms.n_batch = n_prompt;
-    ctx_xsai_parms.no_perf = false;
-
-    llama_context_params ctx_params = to_llama_context_params(ctx_xsai_parms);
+    auto ctx_params = llama_context_default_params();
+    ctx_params.n_ctx = n_prompt + n_predict - 1;
+    ctx_params.n_batch = n_prompt;
+    ctx_params.n_threads = 1;
+    ctx_params.n_threads_batch = 1;
+    ctx_params.no_perf = false;
 
     llama_context * ctx = llama_init_from_model(model, ctx_params);
     if (!ctx) {
@@ -272,8 +296,10 @@ int main(int argc, char ** argv) {
         if (is_prefill) {
             // -------- PREFILL phase --------
             // Signal profiler to start sampling (used by NEMU SimPoint / RTL ckpt)
-            nemu_signal(NEMU_DISABLE_TIME_INTR);
-            nemu_signal(NEMU_NOTIFY_PROFILER);
+            if (profile) {
+                nemu_signal(NEMU_DISABLE_TIME_INTR);
+                nemu_signal(NEMU_NOTIFY_PROFILER);
+            }
 
             printf("\n--- prefill: processing %d prompt tokens ---\n", batch.n_tokens);
             const uint64_t cy0 = read_cycle();
@@ -285,7 +311,6 @@ int main(int argc, char ** argv) {
             cy_prefill = read_cycle()   - cy0;
             ir_prefill = read_instret() - ir0;
 
-            // nemu_signal(NEMU_NOTIFY_PROFILE_EXIT);
             is_prefill = false;
 
         } else {
@@ -379,9 +404,6 @@ int main(int argc, char ** argv) {
             cy_total, cy_to_ms(cy_total));
     fprintf(stderr, "================================================================\n");
     fprintf(stderr, "\n");
-#ifdef GGML_XSAI_ALLOC
-    xsai_alloc_print_stats();
-#endif
     // llama_perf_sampler_print(smpl);
     // llama_perf_context_print(ctx);
     fprintf(stderr, "\n");
