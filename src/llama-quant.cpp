@@ -13,6 +13,12 @@
 #include <thread>
 #include <unordered_map>
 
+extern "C" {
+void dequantize_row_i2_s(const uint8_t * x, float * y, int64_t k, float scale);
+void dequantize_row_i1_s(const uint8_t * x, float * y, int64_t k, float scale);
+size_t quantize_i2_s(const float * src, void * dst, int64_t nrows, int64_t n_per_row, const float * imatrix);
+}
+
 // Quantization types. Changes to this struct must be replicated in quantize.cpp
 struct tensor_quantization {
     std::string name;
@@ -113,6 +119,26 @@ static void llama_tensor_dequantize_impl(
     float * f32_output = (float *) output.data();
 
     const ggml_type_traits * qtype = ggml_get_type_traits(tensor->type);
+    if (tensor->type == GGML_TYPE_I2_S || tensor->type == GGML_TYPE_I1_S) {
+        const uint8_t * data = (const uint8_t *) tensor->data;
+        const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
+        const float * scale = (const float *) (data + row_bytes * (size_t) ggml_nrows(tensor));
+        const int64_t row_elems = tensor->ne[0];
+        const int64_t nrows = ggml_nrows(tensor);
+        GGML_ASSERT(nelements == (size_t) row_elems * nrows);
+        for (int64_t row = 0; row < nrows; ++row) {
+            if (tensor->type == GGML_TYPE_I1_S) {
+                dequantize_row_i1_s(data + (size_t) row * row_bytes,
+                                    f32_output + row * row_elems,
+                                    row_elems, scale[0]);
+            } else {
+                dequantize_row_i2_s(data + (size_t) row * row_bytes,
+                                    f32_output + row * row_elems,
+                                    row_elems, scale[0]);
+            }
+        }
+        return;
+    }
     if (ggml_is_quantized(tensor->type)) {
         if (qtype->to_float == NULL) {
             throw std::runtime_error(format("type %s unsupported for integer quantization: no dequantization available", ggml_type_name(tensor->type)));
@@ -248,7 +274,7 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, ggml_type new_t
             else if (ftype == LLAMA_FTYPE_MOSTLY_IQ3_XXS) {
                 new_type = GGML_TYPE_IQ3_S;
             }
-            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0) {
+            else if (ftype == LLAMA_FTYPE_MOSTLY_TQ1_0 || ftype == LLAMA_FTYPE_MOSTLY_TQ2_0 || ftype == LLAMA_FTYPE_MOSTLY_I2_S) {
                 new_type = GGML_TYPE_Q4_K;
             }
         }
@@ -426,6 +452,17 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, ggml_type new_t
 }
 
 static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * f32_data, void * new_data, const int64_t chunk_size, int64_t nrows, int64_t n_per_row, const float * imatrix, std::vector<std::thread> & workers, const int nthread) {
+    // I2_S has a single tensor-global scale suffix, so row chunks are not
+    // independently representable.  Keep the whole tensor in one call even
+    // when the generic quantizer is configured with worker threads.
+    if (new_type == GGML_TYPE_I2_S) {
+        size_t new_size = ggml_quantize_chunk(new_type, f32_data, new_data, 0, nrows, n_per_row, imatrix);
+        if (!ggml_validate_row_data(new_type, new_data, new_size)) {
+            throw std::runtime_error("quantized data validation failed");
+        }
+        return new_size;
+    }
+
     if (nthread < 2) {
         // single-thread
         size_t new_size = ggml_quantize_chunk(new_type, f32_data, new_data, 0, nrows, n_per_row, imatrix);
@@ -509,6 +546,7 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         case LLAMA_FTYPE_MOSTLY_Q6_K:    default_type = GGML_TYPE_Q6_K;    break;
         case LLAMA_FTYPE_MOSTLY_TQ1_0:   default_type = GGML_TYPE_TQ1_0;   break;
         case LLAMA_FTYPE_MOSTLY_TQ2_0:   default_type = GGML_TYPE_TQ2_0;   break;
+        case LLAMA_FTYPE_MOSTLY_I2_S:    default_type = GGML_TYPE_I2_S;    break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XXS: default_type = GGML_TYPE_IQ2_XXS; break;
         case LLAMA_FTYPE_MOSTLY_IQ2_XS:  default_type = GGML_TYPE_IQ2_XS;  break;
         case LLAMA_FTYPE_MOSTLY_IQ2_S:   default_type = GGML_TYPE_IQ2_XS;  break;

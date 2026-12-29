@@ -1245,6 +1245,27 @@ void llama_kv_cache::set_input_k_shift(ggml_tensor * dst) const {
     }
 }
 
+void llama_kv_cache::set_input_v_occupied(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    const uint32_t slots = dst->ne[0];
+    const uint32_t streams = dst->ne[3];
+    const uint32_t per_stream = ubatch->n_tokens / streams;
+    GGML_ASSERT(ggml_backend_buffer_is_host(dst->buffer));
+    auto * mask = static_cast<float *>(dst->data);
+    for (uint32_t s = 0; s < streams; ++s) {
+        const auto seq = ubatch->seq_id[s * per_stream][0];
+        // Sequences with different histories cannot share one V scale.
+        for (uint32_t i = 0; i < per_stream; ++i) {
+            const uint32_t t = s * per_stream + i;
+            GGML_ASSERT(ubatch->n_seq_id[t] == 1 && ubatch->seq_id[t][0] == seq &&
+                        "BitVLA sequence V requires a separate stream for each sequence");
+        }
+        const auto & cells = v_cells.at(seq_to_stream[seq]);
+        for (uint32_t j = 0; j < slots; ++j) {
+            mask[s * slots + j] = !cells.is_empty(j) && cells.seq_has(j, seq) ? 1.f : 0.f;
+        }
+    }
+}
+
 struct args_set_input_kq_mask {
     const llama_hparams & hparams;
     const llama_ubatch  * ubatch;
@@ -2255,6 +2276,10 @@ void llama_kv_cache_context::set_input_k_idxs(ggml_tensor * dst, const llama_uba
 
 void llama_kv_cache_context::set_input_v_idxs(ggml_tensor * dst, const llama_ubatch * ubatch) const {
     kv->set_input_v_idxs(dst, ubatch, sinfos[i_cur]);
+}
+
+void llama_kv_cache_context::set_input_v_occupied(ggml_tensor * dst, const llama_ubatch * ubatch) const {
+    kv->set_input_v_occupied(dst, ubatch);
 }
 
 void llama_kv_cache_context::set_input_kq_mask(ggml_tensor * dst, const llama_ubatch * ubatch, bool causal_attn) const {

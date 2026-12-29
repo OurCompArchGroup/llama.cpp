@@ -423,11 +423,12 @@ extern "C" {
         // GGML_TYPE_Q4_0_8_8 = 33,
         GGML_TYPE_TQ1_0   = 34,
         GGML_TYPE_TQ2_0   = 35,
-        // GGML_TYPE_IQ4_NL_4_4 = 36,
-        // GGML_TYPE_IQ4_NL_4_8 = 37,
+        GGML_TYPE_I2_S    = 36,
+        // GGML_TYPE_IQ4_NL_4_8 = 37, removed
         // GGML_TYPE_IQ4_NL_8_8 = 38,
         GGML_TYPE_MXFP4   = 39, // MXFP4 (1 block)
-        GGML_TYPE_COUNT   = 40,
+        GGML_TYPE_I1_S    = 40, // BitVLA v2: binary {-s,+s} weights, 1 bit per value
+        GGML_TYPE_COUNT   = 41,
     };
 
     // precision
@@ -463,6 +464,7 @@ extern "C" {
         GGML_FTYPE_MOSTLY_IQ1_M   = 23, // except 1d tensors
         GGML_FTYPE_MOSTLY_BF16    = 24, // except 1d tensors
         GGML_FTYPE_MOSTLY_MXFP4   = 25, // except 1d tensors
+        GGML_FTYPE_MOSTLY_I2_S    = 26, // except 1d tensors
     };
 
     // available tensor operations:
@@ -1411,6 +1413,14 @@ extern "C" {
             struct ggml_tensor * a,
             enum ggml_prec       prec);
 
+    // BitVLA v2: select the activation quantization applied inside an I2_S or
+    // I1_S mul_mat: bits == 4 -> 4-bit absmean (A4), 0 or 8 -> 8-bit
+    // absmax (default).  Must be set on the underlying mul_mat tensor itself,
+    // not on an op that consumes its result.
+    GGML_API void ggml_mul_mat_set_act_bits(
+            struct ggml_tensor * a,
+            int32_t              bits);
+
     // indirect matrix multiplication
     GGML_API struct ggml_tensor * ggml_mul_mat_id(
             struct ggml_context * ctx,
@@ -2331,6 +2341,17 @@ extern "C" {
             float                 scale,
             float                 max_bias,
             float                 logit_softcap);
+
+    // Backend hint for floating input tensors. Other backends may execute
+    // the ordinary floating operation directly on the supplied values.
+    enum ggml_flash_attn_mode {
+        GGML_FLASH_ATTN_DEFAULT = 0,
+        GGML_FLASH_ATTN_BF16,
+        GGML_FLASH_ATTN_BINARY_KV, // sign * scale, K per token and V per channel
+        GGML_FLASH_ATTN_BINARY_RAW, // raw F32 K/V, optional F32 occupied[N] at src[5]
+    };
+    GGML_API void ggml_flash_attn_ext_set_mode(struct ggml_tensor * a, enum ggml_flash_attn_mode mode);
+    GGML_API enum ggml_flash_attn_mode ggml_flash_attn_ext_get_mode(const struct ggml_tensor * a);
 
     GGML_API void ggml_flash_attn_ext_set_prec(
             struct ggml_tensor * a,

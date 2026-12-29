@@ -425,6 +425,10 @@ static bool ggml_backend_cpu_device_supports_op(ggml_backend_dev_t dev, const st
     }
 
     switch (op->op) {
+        case GGML_OP_FLASH_ATTN_EXT:
+            return ggml_flash_attn_ext_get_mode(op) != GGML_FLASH_ATTN_BINARY_RAW;
+        case GGML_OP_CLAMP:
+            return src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16;
         case GGML_OP_CPY:
         case GGML_OP_SET_ROWS:
             return

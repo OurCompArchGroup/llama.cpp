@@ -6,6 +6,7 @@ struct ggml_tensor;
 
 namespace ggml::xsai_backend {
 
+bool native_attention(ggml_tensor * op);
 bool supports_op(const ggml_tensor * op);
 bool compute_op(ggml_tensor * op);
 bool weighted_norm(ggml_tensor * norm, ggml_tensor * mul);

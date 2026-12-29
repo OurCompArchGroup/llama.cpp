@@ -1,4 +1,5 @@
 #include "matmul.hpp"
+#include "patch-gemm.hpp"
 #include "ops.hpp"
 #include "ggml-xsai.h"
 #include "ggml-backend-impl.h"
@@ -17,6 +18,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <cstdlib>
+#include <cmath>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -65,6 +68,14 @@ static bool device_tensor(const ggml_tensor * tensor) {
            reinterpret_cast<uintptr_t>(tensor->data) % ggml_type_size(tensor->type) == 0;
 }
 
+#ifdef __riscv
+static constexpr auto packed_backend = xsai::Backend::ame;
+static constexpr auto packed_path = "ame";
+#else
+static constexpr auto packed_backend = xsai::Backend::scalar;
+static constexpr auto packed_path = "scalar";
+#endif
+
 bool supports_matmul(const ggml_tensor * op) {
     const auto * weight = op->src[0];
     const auto * input = op->src[1];
@@ -72,6 +83,17 @@ bool supports_matmul(const ggml_tensor * op) {
         op->type != GGML_TYPE_F32 || weight->ne[0] != input->ne[0] ||
         weight->ne[1] != op->ne[0] || input->ne[1] != op->ne[1]) {
         return false;
+    }
+    if (packed_type(weight->type)) {
+        const int bits = op->op_params[1];
+        const auto compact = [](const ggml_tensor * t) {
+            return !t->view_src && t->nb[0] == ggml_type_size(t->type) &&
+                   t->nb[1] == ggml_row_size(t->type, t->ne[0]);
+        };
+        return xsai::BitGemm::supports(packed_backend) && !op->src[2] && (bits == 0 || bits == 4 || bits == 8) &&
+               weight->ne[0] <= INT32_MAX / 128 && compact(weight) && compact(input) && compact(op) &&
+               (!op->data || ((!weight->data || disjoint(op, weight)) && (!input->data || disjoint(op, input)))) &&
+               (!weight->data || !input->data || disjoint(weight, input));
     }
     if (weight->type == GGML_TYPE_I8) {
         const int format = op->op_params[2];
@@ -121,16 +143,28 @@ struct Entry {
     std::shared_ptr<Converted> converted;
 };
 
+using Panels = xsai::memory::Allocation<uint8_t>;
+struct PackedEntry {
+    ggml_backend_buffer_t buffer;
+    const void * data;
+    ggml_type type;
+    int64_t k, n;
+    std::shared_ptr<Panels> panels;
+};
+
+static std::list<PackedEntry> packed_cache;
 static std::mutex cache_mutex;
 static std::list<Entry> cache;
 
 void invalidate(ggml_backend_buffer_t buffer) {
     std::lock_guard lock(cache_mutex);
+    packed_cache.remove_if([buffer](const PackedEntry & e) { return e.buffer == buffer; });
     cache.remove_if([buffer](const Entry & entry) { return entry.buffer == buffer; });
 }
 
 void clear_weight_cache() {
     std::lock_guard lock(cache_mutex);
+    packed_cache.clear();
     cache.clear();
 }
 
@@ -180,12 +214,31 @@ static std::shared_ptr<Converted> convert(const ggml_tensor * weight) {
     return converted;
 }
 
+#if defined(__riscv)
+static bool bitvla_small_m_ame(const ggml_tensor * weight, int64_t rows) {
+    if ((rows != 1 && rows != 8) || weight->ne[0] % 32 || weight->ne[1] % 128) {
+        return false;
+    }
+    const char * mode = std::getenv("BITVLA_SMALL_M_BF16");
+    if (!mode || std::strcmp(mode, "ame") != 0) {
+        return false;
+    }
+    if (rows == 1) {
+        return std::strcmp(weight->name, "proprio_projector.fc2.weight") == 0;
+    }
+    return std::strcmp(weight->name, "action_head.model.fc1.weight") == 0 ||
+           std::strcmp(weight->name, "action_head.model.mlp_resnet_blocks.0.ffn.1.weight") == 0 ||
+           std::strcmp(weight->name, "action_head.model.mlp_resnet_blocks.1.ffn.1.weight") == 0;
+}
+#endif
+
 template<class Weight>
 static bool run_gemm(const xsai::TensorView & input, const Weight & weight,
                      const xsai::TensorView & output, const ggml_tensor * activation = nullptr,
-                     [[maybe_unused]] bool direct_glu = false) {
+                     [[maybe_unused]] bool direct_glu = false, const char * trace_bf16 = nullptr,
+                     bool try_small_m_ame = false) {
 #ifndef AM_XSAI
-    if (!activation) {
+    if (!activation && !trace_bf16 && !try_small_m_ame) {
         auto status = xsai::gemm(input, weight, output);
         if (status == xsai::Status::out_of_memory) {
             clear_weight_cache();
@@ -194,12 +247,32 @@ static bool run_gemm(const xsai::TensorView & input, const Weight & weight,
         return status == xsai::Status::success;
     }
 #endif
-    xsai::Gemm gemm_operator(input, weight, output);
+    xsai::GemmOptions options;
+    if (try_small_m_ame) {
+        // OpenLLC needs a full 128-column tile even when only 1 or 8 rows are active.
+        options.backend = xsai::Backend::ame;
+        options.context.threads = 1;
+        options.atom = {128, 128, 32};
+    }
+    xsai::Gemm gemm_operator(input, weight, output, options);
+    const char * fallback = "";
+    const auto plan_status = gemm_operator.status();
+    if (try_small_m_ame && (plan_status == xsai::Status::unsupported || plan_status == xsai::Status::out_of_memory)) {
+        // Fall back only during planning. Never replay a failed AME execution.
+        fallback = plan_status == xsai::Status::unsupported ? " fallback=unsupported" : " fallback=out_of_memory";
+        options = {};
+        options.backend = xsai::Backend::scalar;
+        gemm_operator = xsai::Gemm(input, weight, output, options);
+    }
     if (gemm_operator.status() == xsai::Status::out_of_memory) {
         clear_weight_cache();
-        gemm_operator = xsai::Gemm(input, weight, output);
+        gemm_operator = xsai::Gemm(input, weight, output, options);
     }
     if (!gemm_operator) {
+        return false;
+    }
+    if (options.backend == xsai::Backend::ame &&
+        (gemm_operator.backend() != options.backend || gemm_operator.info().atom != options.atom)) {
         return false;
     }
     const auto execute = [&](const xsai::TensorView & dst) {
@@ -225,6 +298,13 @@ static bool run_gemm(const xsai::TensorView & input, const Weight & weight,
         }
     } else if (!execute(output)) {
         return false;
+    }
+    if (trace_bf16) {
+        GGML_LOG_INFO("XSAI_BF16 path=%s weight=%s m=%lld n=%lld k=%lld tile=%d scratch=%zu%s\n",
+                      gemm_operator.backend() == xsai::Backend::ame ? "ame" :
+                      gemm_operator.backend() == xsai::Backend::scalar ? "scalar" : "other",
+                      trace_bf16, (long long) input.shape()[0], (long long) output.shape()[1],
+                      (long long) input.shape()[1], int(gemm_operator.tile()), gemm_operator.scratch_bytes(), fallback);
     }
 #ifdef AM_XSAI
     const auto & info = gemm_operator.info();
@@ -436,7 +516,266 @@ static bool gemm_per_tensor(ggml_tensor * op, const xsai::TensorView & input, co
 }
 #endif
 
-bool matmul(ggml_tensor * op, const ggml_tensor * activation) {
+// Convert directly from the GGUF bit planes to little-endian BitMTE panels.
+// I1_S already has this order. Only misaligned rows or an N tail need a copy.
+static std::shared_ptr<Panels> pack_weight(const ggml_tensor * w, size_t bytes, const char * & route) {
+    const auto buffer = w->buffer;
+    const bool reusable = buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS;
+    const auto k = w->ne[0], n = w->ne[1];
+    std::lock_guard lock(cache_mutex);
+    if (reusable) {
+        const auto found = std::find_if(packed_cache.begin(), packed_cache.end(), [&](const PackedEntry & e) {
+            return e.buffer == buffer && e.data == w->data && e.type == w->type && e.k == k && e.n == n;
+        });
+        if (found != packed_cache.end()) {
+            route = "hit";
+            packed_cache.splice(packed_cache.begin(), packed_cache, found);
+            return packed_cache.front().panels;
+        }
+    }
+    xsai::memory::Pool pool;
+    auto panels = std::make_shared<Panels>();
+    while (!(*panels = pool.allocate<uint8_t>(bytes))) {
+        if (packed_cache.empty()) {
+            return {};
+        }
+        packed_cache.pop_back();
+    }
+    auto * dst = panels->data();
+    std::memset(dst, 0, bytes);
+    const auto * src = static_cast<const uint8_t *>(w->data);
+    if (w->type == GGML_TYPE_I1_S) {
+        route = "copy";
+        std::memcpy(dst, src, n * w->nb[1]);
+    } else {
+        route = "repack";
+        constexpr uint8_t code[] = {3, 0, 1, 0};
+        const size_t stride = (k + 255) / 256 * 64;
+        for (int64_t row = 0; row < n; ++row) {
+            for (int64_t x = 0; x < k; ++x) {
+                const unsigned value = src[x / 128 * 32 + x % 32] >> (6 - 2 * (x / 32 % 4));
+                dst[x / 4] |= code[value & 3] << (2 * (x % 4));
+            }
+            src += w->nb[1];
+            dst += stride;
+        }
+    }
+    const auto stats = pool.stats();
+    if (reusable && stats.capacity - stats.live_bytes > stats.capacity / 16) {
+        packed_cache.push_front({buffer, w->data, w->type, k, n, panels});
+    }
+    return panels;
+}
+
+static bool bit_product(ggml_tensor * op, BitActivation & a) {
+    const auto * w = op->src[0];
+    const auto * x = op->src[1];
+    if (!device_tensor(w) || !device_tensor(x) || !device_tensor(op)) {
+        return false;
+    }
+    const auto k = w->ne[0], n = w->ne[1], m = x->ne[1];
+    const int ab = op->op_params[1] == 4 ? 4 : 8;
+    const int wb = w->type == GGML_TYPE_I1_S ? 1 : 2;
+    const xsai::BitGemm gemm(m, n, k, ab, wb);
+    float scale;
+    std::memcpy(&scale, static_cast<const uint8_t *>(w->data) + n * w->nb[1], sizeof(scale));
+    if (!gemm.valid() || !std::isfinite(scale) || scale < 0) {
+        return false;
+    }
+    const bool reuse = a.source == x && a.data == x->data && a.m == m && a.k == k && a.ab == ab && a.wb == wb;
+    if (!reuse) {
+        a = {};
+    }
+    xsai::memory::Pool pool;
+    auto allocate = [&pool]<class T>(size_t count) {
+        auto storage = pool.allocate<T>(count);
+        if (!storage) {
+            clear_weight_cache();
+            storage = pool.allocate<T>(count);
+        }
+        return storage;
+    };
+    auto raw = allocate.operator()<int32_t>(gemm.c_bytes() / sizeof(int32_t));
+    if (!reuse) {
+        a.codes = allocate.operator()<uint8_t>(gemm.a_bytes());
+        a.rows = allocate.operator()<xsai::BitRow>(m);
+    }
+    if (!raw || !a.codes || !a.rows) {
+        return false;
+    }
+    const bool trace = std::getenv("GGML_XSAI_BIT_TRACE") != nullptr;
+    const auto stamp = [trace]() { return trace ? ggml_time_us() : int64_t(0); };
+    const auto start = stamp();
+    const char * route = "direct";
+    std::shared_ptr<Panels> panels;
+    xsai::Buffer b{w->data, gemm.b_bytes()};
+    if (wb != 1 || n % 128 || reinterpret_cast<uintptr_t>(w->data) % 64) {
+        panels = pack_weight(w, gemm.b_bytes(), route);
+        if (!panels) {
+            return false;
+        }
+        b.data = panels->data();
+    }
+    const auto packed = stamp();
+    const xsai::Buffer codes{a.codes.data(), a.codes.bytes()};
+    if (!reuse) {
+        if (gemm.quantize(static_cast<const float *>(x->data), codes, a.rows.data()) != xsai::Status::success) {
+            return false;
+        }
+        a.source = x;
+        a.data = x->data;
+        a.m = m;
+        a.k = k;
+        a.ab = ab;
+        a.wb = wb;
+    }
+    const auto quantized = stamp();
+    const xsai::Buffer c{raw.data(), raw.bytes()};
+    if (gemm.run(codes, b, c, packed_backend) != xsai::Status::success) {
+        return false;
+    }
+    const auto computed = stamp();
+    if (gemm.finish(c, a.rows.data(), scale, static_cast<float *>(op->data)) != xsai::Status::success) {
+        return false;
+    }
+    if (trace) {
+        const auto end = stamp();
+        GGML_LOG_INFO("XSAI_BIT path=%s weight=%s W=%d A=%d m=%lld n=%lld k=%lld panels=%s reuse=%d "
+                      "pack_us=%lld quant_us=%lld gemm_us=%lld finish_us=%lld scratch=%zu b_bytes=%zu\n",
+                      packed_path, w->name, wb, ab, (long long) m, (long long) n, (long long) k, route, int(reuse),
+                      (long long) (packed - start), (long long) (quantized - packed),
+                      (long long) (computed - quantized), (long long) (end - computed),
+                      codes.bytes + c.bytes + a.rows.bytes(), b.bytes);
+    }
+    return true;
+}
+
+#if defined(__riscv)
+// Executed as a single CPU graph task. The original tied table and logits
+// stay in host buffers. Only the current vocabulary block visits CLAB.
+void lm_head_ame(ggml_tensor * op, int ith, int, void *) {
+    // GGML passes the thread count of the entire CPU graph to custom ops.
+    if (ith != 0) {
+        return;
+    }
+    const bool trace = std::getenv("BITVLA_LM_HEAD_TRACE") || std::getenv("GGML_XSAI_BIT_TRACE");
+    const auto stamp = [trace]() { return trace ? ggml_time_us() : int64_t(0); };
+    const auto start = stamp();
+    const auto * weight = op->src[0];
+    const auto * input = op->src[1];
+    GGML_ASSERT(matrix(weight) && matrix(input) && matrix(op));
+    GGML_ASSERT(weight->type == GGML_TYPE_BF16 && input->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32);
+    GGML_ASSERT(weight->ne[0] == input->ne[0] && weight->ne[1] == op->ne[0] && input->ne[1] == op->ne[1]);
+    GGML_ASSERT(ggml_backend_buffer_is_host(weight->buffer) && ggml_backend_buffer_is_host(input->buffer) &&
+                ggml_backend_buffer_is_host(op->buffer));
+    const int64_t k = weight->ne[0], n = weight->ne[1], m = op->ne[1];
+    int64_t block = 4096;
+    constexpr int64_t tile = 128;
+    GGML_ASSERT(k == 2560 && m <= 8192 && n > 0);
+
+    const bool mixed = m < tile;
+    const int64_t mp = mixed ? m : (m + tile - 1) / tile * tile;
+    const int64_t mc = std::min(mp, tile);
+    xsai::memory::Pool pool;
+    // Keep just one activation and one vocabulary block live. Under CLAB
+    // pressure, evict reusable panels before shrinking the vocabulary block.
+    const auto initial = pool.stats();
+    const size_t fixed = mixed ? (m * k * sizeof(float) + tile * (tile * sizeof(float) + k * sizeof(ggml_bf16_t)))
+                               : mp * k * sizeof(ggml_bf16_t);
+    const auto per_column = k * sizeof(ggml_bf16_t) + mc * sizeof(float);
+    if (initial.capacity - initial.live_bytes < fixed + block * per_column) {
+        clear_weight_cache();
+    }
+    auto a = mixed ? xsai::memory::Allocation<ggml_bf16_t>{} : pool.allocate<ggml_bf16_t>(mp * k);
+    auto f32 = mixed ? pool.allocate<float>(m * k) : xsai::memory::Allocation<float>{};
+    auto scratch = mixed ? pool.allocate<uint8_t>(tile * (tile * sizeof(float) + k * sizeof(ggml_bf16_t)))
+                         : xsai::memory::Allocation<uint8_t>{};
+    GGML_ASSERT(mixed ? bool(f32) && bool(scratch) : bool(a));
+    xsai::memory::Allocation<ggml_bf16_t> b;
+    xsai::memory::Allocation<float> c;
+    for (; block >= tile; block /= 2) {
+        const auto stats = pool.stats();
+        if (stats.capacity - stats.live_bytes < block * per_column) {
+            continue;
+        }
+        b = pool.allocate<ggml_bf16_t>(block * k);
+        c = pool.allocate<float>(mc * block);
+        if (b && c) {
+            break;
+        }
+        b.reset();
+        c.reset();
+    }
+    GGML_ASSERT(b && c && block >= tile);
+
+    const auto prepared = stamp();
+    const auto * x = static_cast<const float *>(input->data);
+    if (mixed) {
+        std::memcpy(f32.data(), x, m * k * sizeof(float));
+    } else {
+        ggml_fp32_to_bf16_row(x, a.data(), m * k);
+        std::fill_n(a.data() + m * k, (mp - m) * k, ggml_bf16_t{});
+    }
+
+    const auto activation_us = stamp() - prepared;
+    int64_t copy_in_us = 0, gemm_us = 0, copy_out_us = 0, gemms = 0, sync_us = 0;
+    auto * dst = static_cast<float *>(op->data);
+    const auto * w = static_cast<const ggml_bf16_t *>(weight->data);
+    xsai::GemmOptions options;
+    options.backend = xsai::Backend::ame;
+    options.atom = {tile, tile, 32};
+    options.context.threads = 1;
+    for (int64_t col = 0; col < n; col += block) {
+        const int64_t nc = std::min(block, n - col);
+        const int64_t np = (nc + tile - 1) / tile * tile;
+        auto part = stamp();
+        std::memcpy(b.data(), w + col * k, nc * k * sizeof(ggml_bf16_t));
+        std::fill_n(b.data() + nc * k, (np - nc) * k, ggml_bf16_t{});
+        copy_in_us += stamp() - part;
+        const xsai::TensorView rhs(b.data(), {k, np}, xsai::DType::bf16(), xsai::Layout::column_major(k));
+        const xsai::TensorView product(c.data(), {mc, np}, xsai::DType::fp32());
+        const auto lhs = [&](int64_t start) {
+            return mixed ? xsai::TensorView(f32.data(), {mc, k}, xsai::DType::fp32())
+                         : xsai::TensorView(a.data() + start * k, {mc, k}, xsai::DType::bf16());
+        };
+        xsai::Gemm gemm(lhs(0), rhs, product, options, {scratch.data(), scratch.size()});
+        GGML_ASSERT(gemm && gemm.backend() == xsai::Backend::ame);
+        for (int64_t row = 0; row < m; row += mc) {
+            part = stamp();
+            GGML_ASSERT(gemm.run(lhs(row), rhs, product) == xsai::Status::success);
+            gemm_us += stamp() - part;
+            ++gemms;
+            // The AME store wait is inside Gemm::run. Time only the
+            // additional CPU ordering barrier here when profiling.
+            if (trace) {
+                part = stamp();
+                asm volatile("fence rw,rw" ::: "memory");
+                sync_us += stamp() - part;
+            }
+            part = stamp();
+            for (int64_t r = 0; r < std::min(mc, m - row); ++r) {
+                std::memcpy(dst + (row + r) * n + col, c.data() + r * np, nc * sizeof(float));
+            }
+            copy_out_us += stamp() - part;
+        }
+    }
+    if (trace) {
+        const auto bytes = (a.size() + b.size()) * sizeof(ggml_bf16_t) +
+                           (c.size() + f32.size()) * sizeof(float) + scratch.size();
+        GGML_LOG_INFO("XSAI_LM_HEAD path=ame m=%lld n=%lld k=%lld blocks=%lld tail=%lld staging=%zu weight_bytes=%zu gemms=%lld us=%lld activation_us=%lld copy_in_us=%lld gemm_us=%lld copy_out_us=%lld cpu_fence_us=%lld block_n=%lld pool_before=%zu pool_live=%zu\n",
+                      (long long)m, (long long)n, (long long)k,
+                      (long long)((n + block - 1) / block), (long long)((n - 1) % block + 1), bytes,
+                      size_t(n * k) * sizeof(ggml_bf16_t), (long long)gemms, (long long)(stamp() - start),
+                      (long long)activation_us, (long long)copy_in_us, (long long)gemm_us, (long long)copy_out_us, (long long)sync_us, (long long)block,
+                      initial.live_bytes, pool.stats().live_bytes);
+    }
+}
+#endif
+
+bool matmul(ggml_tensor * op, const ggml_tensor * activation, BitActivation * bits) {
+    if (packed_type(op->src[0]->type)) {
+        return bits && !activation && bit_product(op, *bits);
+    }
     const auto * weight = op->src[0];
     const auto depth = weight->ne[0];
     const auto columns = weight->ne[1];
@@ -454,7 +793,28 @@ bool matmul(ggml_tensor * op, const ggml_tensor * activation) {
                                    {output.data<float>(), {panel, columns}}, activation);
     };
     if (weight->type == GGML_TYPE_BF16) {
-        return run_gemm(input, xsai::TensorView(weight->data, {depth, columns}, xsai::DType::bf16(), layout), output);
+        const char * trace = std::getenv("GGML_XSAI_BIT_TRACE") ? weight->name : nullptr;
+        bool small_m_ame = false;
+#if defined(__riscv)
+        const char * patch_accum = std::getenv("BITVLA_PATCH_ACCUM");
+        if (patch_accum && std::strcmp(patch_accum, "split") == 0 && rows == 256 && columns == 1152 &&
+            depth == 608 && std::strcmp(weight->name, "v.patch_embd.weight.k608") == 0) {
+            auto partial = xsai::memory::Pool{}.allocate<float>(rows * columns);
+            auto sum = xsai::memory::Pool{}.allocate<double>(rows * columns);
+            if (!partial || !sum || !patch_split_gemm(input.data<float>(), static_cast<uint16_t *>(weight->data),
+                    output.data<float>(), partial.data(), sum.data())) {
+                return false;
+            }
+            if (trace) {
+                GGML_LOG_INFO("XSAI_BF16 path=ame weight=%s m=256 n=1152 k=608 tile=128 split_k=192 scratch=%zu\n",
+                              trace, (partial.size() * sizeof(float)) + (sum.size() * sizeof(double)));
+            }
+            return true;
+        }
+        small_m_ame = bitvla_small_m_ame(weight, rows);
+#endif
+        return run_gemm(input, xsai::TensorView(weight->data, {depth, columns}, xsai::DType::bf16(), layout),
+                        output, nullptr, false, trace, small_m_ame);
     }
     if (weight->type == GGML_TYPE_I8) {
         const xsai::TensorView codes(weight->data, {depth, columns}, xsai::DType::i8(), layout);

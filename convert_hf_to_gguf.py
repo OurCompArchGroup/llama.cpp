@@ -30,6 +30,34 @@ if 'NO_LOCAL_GGUF' not in os.environ:
 import gguf
 from gguf.vocab import MistralTokenizerType, MistralVocab
 
+# BitVLA weight fake-quantization version.  v1 (default): ternary
+# {-s, 0, +s} absmean weights.  v2: binary {-s, +s} abs_sign weights.
+# The runtime reads the same environment variable to select the matching
+# activation / KV-cache quantization policy.
+BITVLA_QUANT_VERSION = os.environ.get("BITVLA_QUANT", "v1").strip().lower()
+# Weight container override for alignment experiments.  Default: v1 -> I2_S,
+# v2 -> I1_S.  Set to I2_S to force the v2 binary weights into the same 2-bit
+# container used by the host layerwise comparison.
+BITVLA_WEIGHT_CONTAINER = os.environ.get("BITVLA_WEIGHT_CONTAINER", "").strip().upper()
+
+
+def bitvla_v_quant_axis(branch: str) -> str:
+    if BITVLA_QUANT_VERSION not in ("v1", "v2"):
+        raise ValueError("BITVLA_QUANT must be v1 or v2")
+    axis = "sequence" if BITVLA_QUANT_VERSION == "v2" else "head_dim"
+    for key in ("BITVLA_V_QUANT_AXIS", f"BITVLA_{branch.upper()}_V_QUANT_AXIS"):
+        value = os.environ.get(key)
+        if value:
+            if value not in ("head_dim", "sequence"):
+                raise ValueError(f"{key} must be sequence or head_dim")
+            axis = value
+    if BITVLA_QUANT_VERSION == "v1":
+        axis = "head_dim"  # KV quantization is disabled in v1
+    logging.info("BitVLA %s %s_v_quant_axis=%s", BITVLA_QUANT_VERSION, branch, axis)
+    return axis
+
+
+
 try:
     from mistral_common.tokens.tokenizers.base import TokenizerVersion # pyright: ignore[reportMissingImports]
     from mistral_common.tokens.tokenizers.multimodal import DATASET_MEAN as _MISTRAL_COMMON_DATASET_MEAN, DATASET_STD as _MISTRAL_COMMON_DATASET_STD # pyright: ignore[reportMissingImports]
@@ -555,6 +583,7 @@ class ModelBase:
                 # TODO: why do we squeeze here?
                 # data = data_torch.squeeze().numpy()
                 data = data_torch.numpy()
+                logical_shape = data.shape
 
                 n_dims = len(data.shape)
                 data_qtype: gguf.GGMLQuantizationType | bool = self.tensor_force_quant(name, new_name, bid, n_dims)
@@ -634,7 +663,16 @@ class ModelBase:
                     data_qtype = gguf.GGMLQuantizationType.F16
                     data = gguf.quants.quantize(data, data_qtype)
 
-                shape = gguf.quant_shape_from_byte_shape(data.shape, data_qtype) if data.dtype == np.uint8 else data.shape
+                # I2_S/I1_S carry a tensor-global scale suffix and row padding,
+                # so their packed byte shape cannot be used to reconstruct
+                # logical dimensions.  Preserve the source shape explicitly.
+                has_global_scale = data_qtype in (
+                    gguf.GGMLQuantizationType.I2_S,
+                    gguf.GGMLQuantizationType.I1_S,
+                )
+                shape = logical_shape if has_global_scale else (
+                    gguf.quant_shape_from_byte_shape(data.shape, data_qtype) if data.dtype == np.uint8 else data.shape
+                )
 
                 # reverse shape to make it similar to the internal ggml dimension order
                 shape_str = f"{{{', '.join(str(n) for n in reversed(shape))}}}"
@@ -642,7 +680,12 @@ class ModelBase:
                 # n_dims is implicit in the shape
                 logger.info(f"{f'%-{max_name_len}s' % f'{new_name},'} {old_dtype} --> {data_qtype.name}, shape = {shape_str}")
 
-                self.gguf_writer.add_tensor(new_name, data, raw_dtype=data_qtype)
+                self.gguf_writer.add_tensor(
+                    new_name,
+                    data,
+                    raw_shape=shape if has_global_scale else None,
+                    raw_dtype=data_qtype,
+                )
 
     def set_type(self):
         self.gguf_writer.add_type(gguf.GGUFType.MODEL)
@@ -2836,6 +2879,300 @@ class LlavaVisionModel(MmprojModel):
         return # skip other tensors
 
 
+class BitVLAActionModelMixin:
+    """Load the action head and proprio projector used by BitVLA checkpoints."""
+
+    action_chunk = 8
+    action_head_layer_norm_epsilon = 1e-5
+
+    @staticmethod
+    def _find_checkpoint(dir_model: Path, prefix: str) -> Path:
+        matches = sorted(dir_model.glob(f"{prefix}--*_checkpoint.pt"))
+        if len(matches) != 1:
+            names = ", ".join(path.name for path in matches) or "none"
+            raise ValueError(
+                f"expected exactly one {prefix} checkpoint in {dir_model}, found: {names}"
+            )
+        return matches[0]
+
+    @staticmethod
+    def _load_checkpoint(path: Path) -> dict[str, Tensor]:
+        state = torch.load(path, map_location="cpu", weights_only=True)
+        if not isinstance(state, dict):
+            raise ValueError(f"checkpoint {path} does not contain a state dictionary")
+
+        result: dict[str, Tensor] = {}
+        for name, tensor in state.items():
+            if not isinstance(name, str) or not isinstance(tensor, torch.Tensor):
+                raise ValueError(f"checkpoint {path} contains a non-tensor state entry: {name!r}")
+            if name.startswith("module."):
+                name = name[len("module."):]
+            if name in result:
+                raise ValueError(f"checkpoint {path} contains duplicate state entry {name!r}")
+            result[name] = tensor.detach().cpu()
+        return result
+
+    @staticmethod
+    def _require_checkpoint_keys(state: dict[str, Tensor], expected: set[str], label: str) -> None:
+        actual = set(state)
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        if missing or extra:
+            details = []
+            if missing:
+                details.append(f"missing={missing}")
+            if extra:
+                details.append(f"unexpected={extra}")
+            raise ValueError(f"invalid {label} checkpoint schema ({'; '.join(details)})")
+
+    def _validate_action_modules(
+        self,
+        action: dict[str, Tensor],
+        proprio: dict[str, Tensor],
+    ) -> None:
+        proprio_keys = {"fc1.weight", "fc1.bias", "fc2.weight", "fc2.bias"}
+        self._require_checkpoint_keys(proprio, proprio_keys, "proprio projector")
+
+        fc1_w = proprio["fc1.weight"]
+        fc1_b = proprio["fc1.bias"]
+        fc2_w = proprio["fc2.weight"]
+        fc2_b = proprio["fc2.bias"]
+        if fc1_w.ndim != 2 or fc2_w.ndim != 2:
+            raise ValueError("proprio projector linear weights must be rank-2")
+        self.proprio_dim = fc1_w.shape[1]
+        self.action_llm_dim = fc1_w.shape[0]
+        if tuple(fc1_b.shape) != (self.action_llm_dim,):
+            raise ValueError("proprio projector fc1 bias shape does not match fc1 weight")
+        if (
+            tuple(fc2_w.shape) != (self.action_llm_dim, self.action_llm_dim)
+            or tuple(fc2_b.shape) != (self.action_llm_dim,)
+        ):
+            raise ValueError("proprio projector fc2 shape does not match fc1 output dimension")
+        text_config = self.hparams.get("text_config", self.hparams)
+        if self.action_llm_dim != text_config.get("hidden_size"):
+            raise ValueError(
+                "action module hidden dimension does not match text_config.hidden_size "
+                f"({self.action_llm_dim} != {text_config.get('hidden_size')})"
+            )
+
+        block_ids = sorted({
+            int(name.split(".")[2])
+            for name in action
+            if name.startswith("model.mlp_resnet_blocks.") and name.split(".")[2].isdigit()
+        })
+        if not block_ids or block_ids != list(range(len(block_ids))):
+            raise ValueError(f"action head blocks must be contiguous from zero, got {block_ids}")
+
+        expected_action = {
+            "model.layer_norm1.weight",
+            "model.layer_norm1.bias",
+            "model.fc1.weight",
+            "model.fc1.bias",
+            "model.layer_norm2.weight",
+            "model.layer_norm2.bias",
+            "model.fc2.weight",
+            "model.fc2.bias",
+        }
+        for bid in block_ids:
+            expected_action.update({
+                f"model.mlp_resnet_blocks.{bid}.ffn.0.weight",
+                f"model.mlp_resnet_blocks.{bid}.ffn.0.bias",
+                f"model.mlp_resnet_blocks.{bid}.ffn.1.weight",
+                f"model.mlp_resnet_blocks.{bid}.ffn.1.bias",
+            })
+        self._require_checkpoint_keys(action, expected_action, "action head")
+
+        action_fc1_w = action["model.fc1.weight"]
+        action_fc2_w = action["model.fc2.weight"]
+        if action_fc1_w.ndim != 2 or action_fc2_w.ndim != 2:
+            raise ValueError("action head linear weights must be rank-2")
+        if action_fc1_w.shape[0] != self.action_llm_dim:
+            raise ValueError("action head hidden dimension does not match proprio projector output dimension")
+        self.action_input_dim = action_fc1_w.shape[1]
+        self.action_dim = action_fc2_w.shape[0]
+        if action_fc2_w.shape[1] != self.action_llm_dim:
+            raise ValueError("action head output projection does not match hidden dimension")
+        if self.action_input_dim != self.action_dim * self.action_llm_dim:
+            raise ValueError(
+                "action head input dimension must be action_dimension * llm_dimension "
+                f"({self.action_dim} * {self.action_llm_dim}), got {self.action_input_dim}"
+            )
+
+        shape_checks = {
+            "model.layer_norm1.weight": (self.action_input_dim,),
+            "model.layer_norm1.bias": (self.action_input_dim,),
+            "model.fc1.bias": (self.action_llm_dim,),
+            "model.layer_norm2.weight": (self.action_llm_dim,),
+            "model.layer_norm2.bias": (self.action_llm_dim,),
+            "model.fc2.bias": (self.action_dim,),
+        }
+        for name, shape in shape_checks.items():
+            if tuple(action[name].shape) != shape:
+                raise ValueError(
+                    f"action head tensor {name} has shape {tuple(action[name].shape)}, expected {shape}"
+                )
+        for bid in block_ids:
+            block_shapes = {
+                f"model.mlp_resnet_blocks.{bid}.ffn.0.weight": (self.action_llm_dim,),
+                f"model.mlp_resnet_blocks.{bid}.ffn.0.bias": (self.action_llm_dim,),
+                f"model.mlp_resnet_blocks.{bid}.ffn.1.weight": (self.action_llm_dim, self.action_llm_dim),
+                f"model.mlp_resnet_blocks.{bid}.ffn.1.bias": (self.action_llm_dim,),
+            }
+            for name, shape in block_shapes.items():
+                if tuple(action[name].shape) != shape:
+                    raise ValueError(
+                        f"action head tensor {name} has shape {tuple(action[name].shape)}, expected {shape}"
+                    )
+        self.action_block_count = len(block_ids)
+
+    def index_tensors(self, remote_hf_model_id: str | None = None) -> dict[str, Callable[[], Tensor]]:
+        is_bitvla = self.hparams.get("model_type") == "openvla"
+        if is_bitvla and remote_hf_model_id is not None:
+            raise ValueError("remote BitVLA conversion cannot load action module checkpoints")
+        tensors = super().index_tensors(remote_hf_model_id)
+        if not is_bitvla:
+            return tensors
+
+        self.action_head_path = self._find_checkpoint(self.dir_model, "action_head")
+        self.proprio_projector_path = self._find_checkpoint(self.dir_model, "proprio_projector")
+        action = self._load_checkpoint(self.action_head_path)
+        proprio = self._load_checkpoint(self.proprio_projector_path)
+        self._validate_action_modules(action, proprio)
+
+        for prefix, state in (("action_head.", action), ("proprio_projector.", proprio)):
+            for name, tensor in state.items():
+                full_name = prefix + name
+                if self.lazy:
+                    tensors[full_name] = lambda tensor=tensor: LazyTorchTensor.from_eager(tensor)
+                else:
+                    tensors[full_name] = lambda tensor=tensor: tensor
+        return tensors
+
+    def set_action_gguf_parameters(self) -> None:
+        if not hasattr(self, "action_head_path"):
+            return
+        self.gguf_writer.add_uint32("bitvla.llm_dimension", self.action_llm_dim)
+        self.gguf_writer.add_uint32("bitvla.action_dimension", self.action_dim)
+        self.gguf_writer.add_uint32("bitvla.action_chunk", self.action_chunk)
+        self.gguf_writer.add_uint32("bitvla.proprio_dimension", self.proprio_dim)
+        self.gguf_writer.add_uint32("bitvla.action_head.block_count", self.action_block_count)
+        self.gguf_writer.add_uint32("bitvla.action_head.input_dimension", self.action_input_dim)
+        self.gguf_writer.add_uint32("bitvla.action_head.hidden_dimension", self.action_llm_dim)
+        self.gguf_writer.add_float32(
+            "bitvla.action_head.layer_norm_epsilon", self.action_head_layer_norm_epsilon
+        )
+        self.gguf_writer.add_string("bitvla.action_head.type", "l1_regression")
+        self.gguf_writer.add_string("bitvla.action_head.activation", "relu")
+        self.gguf_writer.add_string("bitvla.proprio_projector.activation", "gelu")
+        self.gguf_writer.add_string("bitvla.source.action_head", self.action_head_path.name)
+        self.gguf_writer.add_string("bitvla.source.proprio_projector", self.proprio_projector_path.name)
+
+
+@ModelBase.register("Llava_OpenVLAForActionPrediction")
+class BitVLAVisionModel(BitVLAActionModelMixin, MmprojModel):
+    """Convert BitVLA's non-language modules to an mmproj GGUF."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        assert self.hparams_vision is not None
+        if "model_type" not in self.hparams_vision:
+            raise ValueError("BitVLA mmproj requires vision_config.model_type")
+        if "siglip" not in str(self.hparams_vision["model_type"]).lower():
+            raise ValueError(
+                f"BitVLA mmproj requires a SigLIP vision encoder, got {self.hparams_vision['model_type']!r}"
+            )
+
+    def set_gguf_parameters(self):
+        super().set_gguf_parameters()
+        assert self.hparams_vision is not None
+        vision = self.hparams_vision
+        self.gguf_writer.add_string("bitvla.quant_version", BITVLA_QUANT_VERSION)
+        self.gguf_writer.add_string("bitvla.vit_v_quant_axis", bitvla_v_quant_axis("vit"))
+        self.gguf_writer.add_clip_projector_type(gguf.VisionProjectorType.BITVLA)
+        self.gguf_writer.add_bool("clip.has_llava_projector", True)
+        self.gguf_writer.add_vision_attention_layernorm_eps(vision.get("layer_norm_eps", 1e-6))
+        self.gguf_writer.add_string("clip.vision.feature_select_strategy",
+                                    self.global_config.get("vision_feature_select_strategy", "full"))
+        feature_layer = self.global_config.get("vision_feature_layer", -1)
+        if isinstance(feature_layer, int):
+            feature_layers = [feature_layer]
+        else:
+            feature_layers = list(feature_layer)
+        n_layers = int(vision["num_hidden_layers"])
+        normalized = [layer if layer >= 0 else n_layers + layer + 1 for layer in feature_layers]
+        self.gguf_writer.add_array("clip.vision.feature_layer", normalized)
+        self.gguf_writer.add_string("clip.vision.hidden_act", vision.get("hidden_act", "gelu_pytorch_tanh"))
+        self.gguf_writer.add_string("clip.vision.projector.hidden_act",
+                                    self.global_config.get("projector_hidden_act", "gelu"))
+        self.set_action_gguf_parameters()
+
+    @staticmethod
+    def weight_quant(weight: Tensor) -> Tensor:
+        """Apply the fake quantization used by BitVLA's SigLIP BitLinear.
+
+        Return float32 on purpose: the GGUF packer must see the same float32
+        fake-quant values as the PyTorch reference (``--dtype float32``).
+        Casting back to the checkpoint dtype here would bake a bf16 round-trip
+        into the I2_S/I1_S global scale and make the two implementations differ
+        at the source.
+        """
+        weight = weight.float()
+        scale = weight.abs().mean().clamp(min=1e-5)
+        if BITVLA_QUANT_VERSION == "v2":
+            # v2: binary weights {-s, +s}; x == 0 maps to +1, matching
+            # torch.where(x >= 0, +1, -1) in the PyTorch reference.
+            return torch.where(weight >= 0, torch.ones_like(weight), -torch.ones_like(weight)) * scale
+        # v1: match WeightQuant.forward exactly (s = 1/scale), not the
+        # algebraically-equivalent absmean() helper: the two differ by ULPs.
+        iscale = 1 / scale
+        return (weight * iscale).round().clamp(-1, 1) / iscale
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int):
+        del new_name, bid
+
+        # The vision tower's attention and MLP linears are BitLinear in the
+        # BitVLA checkpoint.  Store only those trained weights as the BitVLA
+        # weight type (v1 ternary I2_S, v2 binary I1_S) so runtime can dispatch
+        # the native AME kernels.  The visual projector is a conventional
+        # nn.Linear and must remain BF16.
+        if n_dims == 2 and re.match(
+            r"^vision_tower\.vision_model\.encoder\.layers\.\d+\."
+            r"(?:self_attn\.(?:q|k|v|out)_proj|mlp\.fc[12])\.weight$",
+            name,
+        ):
+            if BITVLA_QUANT_VERSION == "v2" and BITVLA_WEIGHT_CONTAINER != "I2_S":
+                return gguf.GGMLQuantizationType.I1_S
+            return gguf.GGMLQuantizationType.I2_S
+
+        return False
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        if name.startswith(("action_head.", "proprio_projector.")):
+            yield name, data_torch
+            return
+
+        # LlavaVisionModel permutes Q/K for language-model-style attention. A
+        # SigLIP encoder uses ordinary multi-head attention, so retain the HF
+        # Q/K layout and only pass vision/projector tensors to the base mapper.
+        if name.startswith(("vision_tower.", "vision_model.", "multi_modal_projector.", "mm_projector.")):
+            if re.match(
+                r"^vision_tower\.vision_model\.encoder\.layers\.\d+\."
+                r"(?:self_attn\.(?:q|k|v|out)_proj|mlp\.fc[12])\.weight$",
+                name,
+            ):
+                data_torch = self.weight_quant(data_torch)
+
+            # TensorNameMap numbers this sequence from the source suffix
+            # (linear_1 -> mm.1), while clip.cpp uses the LLaVA convention
+            # linear_1 -> mm.0 and linear_2 -> mm.2.
+            if name.startswith("multi_modal_projector.linear_1."):
+                for mapped_name, mapped_tensor in MmprojModel.modify_tensors(self, data_torch, name, bid):
+                    yield mapped_name.replace("mm.1.", "mm.0.", 1), mapped_tensor
+            else:
+                yield from MmprojModel.modify_tensors(self, data_torch, name, bid)
+        return
+
+
 @ModelBase.register("Idefics3ForConditionalGeneration", "SmolVLMForConditionalGeneration")
 class SmolVLMModel(MmprojModel):
     def __init__(self, *args, **kwargs):
@@ -3187,6 +3524,78 @@ class BitnetModel(TextModel):
             # transform weight into 1/0/-1 (in fp32)
             data_torch = self.weight_quant(data_torch)
 
+        yield from super().modify_tensors(data_torch, name, bid)
+
+@ModelBase.register("BitNetForCausalLM")
+class Bitnet25Model(BitnetModel):
+    model_arch = gguf.MODEL_ARCH.BITNET_25
+
+    def weight_quant(self, weight: Tensor) -> Tensor:
+        # Keep the fake-quant result in float32 so the GGUF packer and the
+        # PyTorch reference (--dtype float32) derive the same global scale.
+        weight = weight.float()
+        scale = weight.abs().mean().clamp(min=1e-5)
+        if BITVLA_QUANT_VERSION == "v2":
+            # v2: binary weights {-s, +s}; x == 0 maps to +1, matching
+            # torch.where(x >= 0, +1, -1) in the PyTorch reference.
+            return torch.where(weight >= 0, torch.ones_like(weight), -torch.ones_like(weight)) * scale
+        iscale = 1 / scale
+        # TODO: multiply by the scale directly instead of inverting it twice
+        # (this is also unnecessarily doubly inverted upstream)
+        # ref: https://huggingface.co/1bitLLM/bitnet_b1_58-3B/blob/af89e318d78a70802061246bf037199d2fb97020/utils_quant.py#L10
+        return (weight * iscale).round().clamp(-1, 1) / iscale
+
+    def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
+        del name
+        # v2 binary W1 weights normally get the dedicated 1-bit container so
+        # the AME I1PACK8 path can consume them without an I2_S repack.  For
+        # alignment experiments BITVLA_WEIGHT_CONTAINER=I2_S forces the same
+        # 2-bit container for both recipes.  v1 also writes I2_S directly here
+        # (instead of a bf16 intermediate + llama-quantize) so the global scale
+        # comes from the float32 fake-quant weights.
+        if n_dims == 2 and any(
+            self.match_model_tensor_name(new_name, key, bid)
+            for key in (
+                gguf.MODEL_TENSOR.ATTN_Q,
+                gguf.MODEL_TENSOR.ATTN_K,
+                gguf.MODEL_TENSOR.ATTN_V,
+                gguf.MODEL_TENSOR.ATTN_OUT,
+                gguf.MODEL_TENSOR.FFN_UP,
+                gguf.MODEL_TENSOR.FFN_DOWN,
+                gguf.MODEL_TENSOR.FFN_GATE,
+            )
+        ):
+            if BITVLA_QUANT_VERSION == "v2" and BITVLA_WEIGHT_CONTAINER != "I2_S":
+                return gguf.GGMLQuantizationType.I1_S
+            return gguf.GGMLQuantizationType.I2_S
+        return False
+
+    def set_vocab(self):
+        self._set_vocab_gpt2()
+
+    def set_gguf_parameters(self):
+        TextModel.set_gguf_parameters(self)
+        self.gguf_writer.add_string("bitvla.quant_version", BITVLA_QUANT_VERSION)
+        self.gguf_writer.add_string("bitvla.llm_v_quant_axis", bitvla_v_quant_axis("llm"))
+        self.gguf_writer.add_vocab_size(self.hparams["vocab_size"])
+        head_dim = self.hparams.get(
+            "head_dim",
+            self.hparams["hidden_size"] // self.hparams["num_attention_heads"],
+        )
+        self.gguf_writer.add_rope_dimension_count(head_dim)
+
+    def modify_tensors(self, data_torch: Tensor, name: str, bid: int | None) -> Iterable[tuple[str, Tensor]]:
+        # Standalone BitNet uses model.* directly. Only a composite
+        # checkpoint needs the language_model prefix filter.
+        if "text_config" in self.hparams:
+            if not name.startswith("language_model."):
+                return
+            name = name.removeprefix("language_model.")
+        if name == "lm_head.weight" and self.hparams.get("tie_word_embeddings", True):
+            key = ("language_model." if "text_config" in self.hparams else "") + "model.embed_tokens.weight"
+            if key in self.model_tensors and torch.equal(data_torch, self.model_tensors[key]()):
+                logger.info("Omitting identical tied BitNet output and embedding weights")
+                return
         yield from super().modify_tensors(data_torch, name, bid)
 
 
@@ -11183,6 +11592,9 @@ def main() -> None:
     else:
         logging.basicConfig(level=logging.INFO)
 
+    if BITVLA_QUANT_VERSION == "v2":
+        logger.warning("BitVLA weight quantization: v2 (binary abs_sign weights) -- BITVLA_QUANT=v2 is set")
+
     if args.remote:
         hf_repo_id = args.model
         from huggingface_hub import snapshot_download
@@ -11239,6 +11651,11 @@ def main() -> None:
         hparams = ModelBase.load_hparams(dir_model, is_mistral_format)
         if not is_mistral_format:
             model_architecture = get_model_architecture(hparams, model_type)
+            # A base BitVLA checkpoint shares its outer class with ordinary
+            # LLaVA. Select the BitVLA projector only for its BitNet backbone.
+            if (args.mmproj and model_architecture == "LlavaForConditionalGeneration" and
+                    "BitNetForCausalLM" in hparams.get("text_config", {}).get("architectures", [])):
+                model_architecture = "Llava_OpenVLAForActionPrediction"
             logger.info(f"Model architecture: {model_architecture}")
             try:
                 model_class = ModelBase.from_model_architecture(model_architecture, model_type=model_type)

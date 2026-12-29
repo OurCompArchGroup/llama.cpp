@@ -354,7 +354,32 @@ class GGUFWriter:
         else:
             dtype = raw_dtype
             if tensor_dtype == np.uint8:
-                tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
+                if raw_dtype == GGMLQuantizationType.I2_S:
+                    if not tensor_shape or min(tensor_shape) <= 0:
+                        raise ValueError(
+                            f"Invalid I2_S tensor: shape {tuple(tensor_shape)} must be non-empty"
+                        )
+                    n_elements = prod(tensor_shape)
+                    row_bytes = ((tensor_shape[-1] + 127) // 128) * 32
+                    expected_nbytes = (n_elements // tensor_shape[-1]) * row_bytes + 32
+                    if tensor_nbytes != expected_nbytes:
+                        raise ValueError(
+                            f"Invalid I2_S tensor: shape {tuple(tensor_shape)} needs "
+                            f"{expected_nbytes} bytes, got {tensor_nbytes}"
+                        )
+                elif raw_dtype == GGMLQuantizationType.I1_S:
+                    if not tensor_shape or min(tensor_shape) <= 0:
+                        raise ValueError("Invalid I1_S tensor: empty shape")
+                    n_elements = prod(tensor_shape)
+                    row_bytes = ((tensor_shape[-1] + 511) // 512) * 64
+                    expected_nbytes = (n_elements // tensor_shape[-1]) * row_bytes + 32
+                    if tensor_nbytes != expected_nbytes:
+                        raise ValueError(
+                            f"Invalid I1_S tensor: shape {tuple(tensor_shape)} needs "
+                            f"{expected_nbytes} bytes, got {tensor_nbytes}"
+                        )
+                else:
+                    tensor_shape = quant_shape_from_byte_shape(tensor_shape, raw_dtype)
 
         # make sure there is at least one tensor before splitting
         if len(self.tensors[-1]) > 0:

@@ -1,16 +1,26 @@
 #include "ggml-cpp.h"
 #include "ggml-xsai.h"
+#include "ggml-cpu.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
 #include <vector>
 
-static void test_product(ggml_backend_t device, ggml_backend_t cpu, ggml_type type, int tokens) {
+static void test_product(ggml_backend_t device, ggml_backend_t cpu, ggml_type type, int tokens,
+                         const char * name = nullptr) {
     constexpr int depth = 64;
     constexpr int columns = 128;
     ggml_context_ptr weights(ggml_init({ 4096, nullptr, true }));
     auto * weight = ggml_new_tensor_2d(weights.get(), type, depth, columns);
+    if (name) {
+        ggml_set_name(weight, name);
+    }
     ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(weights.get(), device));
     GGML_ASSERT(buffer);
     ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
@@ -75,6 +85,46 @@ static void test_product(ggml_backend_t device, ggml_backend_t cpu, ggml_type ty
     }
     std::printf("%s tokens=%d: XSAI MUL_MAT -> CPU SQR, reuse and weight replacement passed\n",
                 ggml_type_name(type), tokens);
+}
+
+static void test_bitvla_small_m(ggml_backend_t device, ggml_backend_t cpu) {
+    bool enabled = false;
+#ifdef __riscv
+    const char * mode = std::getenv("BITVLA_SMALL_M_BF16");
+    enabled = mode && std::strcmp(mode, "ame") == 0;
+#endif
+    struct Trace {
+        ggml_log_callback previous;
+        void * user_data;
+        bool expect_ame;
+        int seen;
+    };
+    auto check = [&](const char * name, int rows, bool eligible) {
+        Trace trace{};
+        trace.expect_ame = enabled && eligible;
+        ggml_log_get(&trace.previous, &trace.user_data);
+        ggml_log_set([](ggml_log_level level, const char * msg, void * data) {
+            auto & record = *static_cast<Trace *>(data);
+            if (std::strstr(msg, "XSAI_BF16 path=")) {
+                GGML_ASSERT(std::strstr(msg, record.expect_ame ? "path=ame " : "path=scalar "));
+                GGML_ASSERT(std::strstr(msg, record.expect_ame ? "tile=128 " : "tile=0 "));
+                ++record.seen;
+            }
+            record.previous(level, msg, record.user_data);
+        }, &trace);
+        test_product(device, cpu, GGML_TYPE_BF16, rows, name);
+        ggml_log_set(trace.previous, trace.user_data);
+        if (std::getenv("GGML_XSAI_BIT_TRACE")) {
+            GGML_ASSERT(trace.seen == 3);
+        }
+    };
+    check("proprio_projector.fc2.weight", 1, true);
+    check("action_head.model.fc1.weight", 8, true);
+    check("action_head.model.mlp_resnet_blocks.0.ffn.1.weight", 8, true);
+    check("action_head.model.mlp_resnet_blocks.1.ffn.1.weight", 8, true);
+    check("proprio_projector.fc1.weight", 1, false);
+    check("action_head.model.fc2.weight", 8, false);
+    check("action_head.model.fc1.weight", 1, false);
 }
 
 static void test_scaled_dispatch(ggml_backend_t device, ggml_backend_t cpu, ggml_xsai_q8_format format) {
@@ -369,6 +419,62 @@ static void test_cache_attention(ggml_backend_t device, ggml_backend_t cpu, ggml
     std::printf("XSAI pp256 KV writer=%s -> attention, two updates passed\n", ggml_backend_name(writer));
 }
 
+// Strided Q/K/V, grouped query heads, a trailing masked cache region, and
+// two different choices of a single visible key across the 128-token boundary.
+static void test_native_attention(ggml_backend_t device, ggml_flash_attn_mode mode) {
+    constexpr int d = 72, m = 2, n = 136, h = 4, kv = 2;
+    ggml_context_ptr ctx(ggml_init({ 1 << 20, nullptr, true }));
+    auto * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, d, h, m);
+    auto * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, d, kv, n);
+    auto * v = ggml_dup_tensor(ctx.get(), k);
+    auto * mask = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, n, m);
+    const auto permute = [&](ggml_tensor * x) { return ggml_permute(ctx.get(), x, 0, 2, 1, 3); };
+    auto * out = ggml_flash_attn_ext(ctx.get(), permute(q), permute(k), permute(v), mask, 0.125f, 0, 0);
+    GGML_ASSERT(ggml_flash_attn_ext_get_mode(out) == GGML_FLASH_ATTN_DEFAULT);
+    ggml_flash_attn_ext_set_mode(out, mode);
+    ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
+    GGML_ASSERT(ggml_flash_attn_ext_get_mode(out) == mode);
+    auto invalid = *out;
+    invalid.src[4] = mask;
+    GGML_ASSERT(!ggml_backend_supports_op(device, &invalid));
+    if (!ggml_backend_supports_op(device, out)) {
+#ifdef __riscv
+        GGML_ASSERT(!std::getenv("GGML_XSAI_REQUIRE_BITMTE"));
+#endif
+        return;
+    }
+    auto * graph = ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph, out);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    GGML_ASSERT(buffer);
+    ggml_backend_buffer_clear(buffer.get(), 0);
+    std::vector<ggml_fp16_t> bias(n * m, ggml_fp32_to_fp16(-INFINITY));
+    bias[0] = bias[n + 128] = 0;
+    std::vector<float> keys(n * kv * d, 0.5f), values(n * kv * d);
+    for (int j = 0; j < n; ++j) {
+        for (int head = 0; head < kv; ++head) {
+            for (int x = 0; x < d; ++x) {
+                values[(j * kv + head) * d + x] = (j == 128 ? -1.f : 1.f) * (head + 1) * (x % 8 + 1);
+            }
+        }
+    }
+    ggml_backend_tensor_set(k, keys.data(), 0, ggml_nbytes(k));
+    ggml_backend_tensor_set(v, values.data(), 0, ggml_nbytes(v));
+    ggml_backend_tensor_set(mask, bias.data(), 0, ggml_nbytes(mask));
+    GGML_ASSERT(ggml_backend_graph_compute(device, graph) == GGML_STATUS_SUCCESS);
+    std::vector<float> actual(m * h * d);
+    ggml_backend_tensor_get(out, actual.data(), 0, ggml_nbytes(out));
+    for (int i = 0; i < m; ++i) {
+        for (int head = 0; head < h; ++head) {
+            for (int x = 0; x < d; ++x) {
+                const float expected = values[(i * 128 * kv + head / 2) * d + x];
+                GGML_ASSERT(std::abs(actual[(i * h + head) * d + x] - expected) < 1e-4f);
+            }
+        }
+    }
+    std::printf("XSAI native FA mode=%d strided GQA and masked tail passed\n", int(mode));
+}
+
 static void test_attention(ggml_backend_t device, int queries) {
     constexpr int channels = 64;
     constexpr int keys = 256;
@@ -489,16 +595,298 @@ static void test_inplace(ggml_backend_t device) {
     std::puts("XSAI graph preflight and in-place RMSNorm -> softmax passed");
 }
 
+static void test_bit_product(ggml_backend_t device, ggml_backend_t cpu, ggml_type type, int n, int k, int m) {
+    const bool binary = type == GGML_TYPE_I1_S;
+    const size_t stride = binary ? ((k + 511) / 512 * 64) : ((k + 127) / 128 * 32);
+    ggml_context_ptr source(ggml_init({ 1 << 20, nullptr, false }));
+    auto * tensor = ggml_new_tensor_2d(source.get(), type, k, n);
+    auto * clamp = ggml_clamp(source.get(), tensor, -1.f, 1.f);
+    GGML_ASSERT(!ggml_backend_supports_op(cpu, clamp));
+    GGML_ASSERT(!ggml_backend_supports_op(device, clamp));
+    ggml_set_name(tensor, "bit.weight");
+    GGML_ASSERT(tensor->nb[1] == stride && ggml_nbytes(tensor) == n * stride + 32);
+    std::vector<float> values(k * n);
+    for (int i = 0; i < k * n; ++i) {
+        values[i] = float((i * 7 + i / 11) % 3 - 1) / 4;
+    }
+    GGML_ASSERT(ggml_quantize_chunk(type, values.data(), tensor->data, 0, n, k, nullptr) == ggml_nbytes(tensor));
+    if (!binary) {
+        // The alternate file code 11 also represents zero.
+        static_cast<uint8_t *>(tensor->data)[0] |= 0xc0;
+    }
+    gguf_context_ptr file(gguf_init_empty());
+    gguf_add_tensor(file.get(), tensor);
+    // Isolate concurrent invocations and never truncate a pre-existing file.
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("test-xsai-" + std::to_string(std::random_device{}()));
+    GGML_ASSERT(std::filesystem::create_directory(dir));
+    const auto path = (dir / "packed.gguf").string();
+    const auto * name = path.c_str();
+    GGML_ASSERT(gguf_write_to_file(file.get(), name, false));
+    ggml_context * loaded_ctx = nullptr;
+    gguf_context_ptr read(gguf_init_from_file(name, { false, &loaded_ctx }));
+    ggml_context_ptr loaded(loaded_ctx);
+    GGML_ASSERT(read && loaded && gguf_get_tensor_size(read.get(), 0) == n * stride + 32);
+    GGML_ASSERT(std::remove(name) == 0);
+    GGML_ASSERT(std::filesystem::remove(dir));
+    auto * reference = ggml_get_tensor(loaded.get(), "bit.weight");
+    GGML_ASSERT(reference && reference->type == type && reference->nb[1] == stride);
+    GGML_ASSERT(std::memcmp(reference->data, tensor->data, ggml_nbytes(tensor)) == 0);
+
+    ggml_context_ptr weights(ggml_init({ 4096, nullptr, true }));
+    auto * weight = ggml_dup_tensor(weights.get(), reference);
+    ggml_set_name(weight, "bit.weight");
+    ggml_backend_buffer_ptr storage(ggml_backend_alloc_ctx_tensors(weights.get(), device));
+    GGML_ASSERT(storage);
+    ggml_backend_buffer_set_usage(storage.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    ggml_context_ptr ctx(ggml_init({ 1 << 20, nullptr, true }));
+    ggml_context_ptr host(ggml_init({ 1 << 20, nullptr, false }));
+    auto * input = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F32, k, m);
+    auto * plain = ggml_new_tensor_2d(host.get(), GGML_TYPE_F32, k, m);
+    auto * graph = ggml_new_graph(ctx.get());
+    auto * control = ggml_new_graph(host.get());
+    std::vector<ggml_tensor *> products, expected;
+    for (int bits : {4, 4, 8, 0}) {
+        auto * result = ggml_mul_mat(ctx.get(), weight, input);
+        auto * answer = ggml_mul_mat(host.get(), reference, plain);
+        ggml_mul_mat_set_act_bits(result, bits);
+        ggml_mul_mat_set_act_bits(answer, bits);
+#ifdef __riscv
+        if (products.empty() && !ggml_backend_supports_op(device, result) &&
+            !std::getenv("GGML_XSAI_REQUIRE_BITMTE")) {
+            std::puts("XSAI packed product skipped (native support disabled)");
+            return;
+        }
+#endif
+        GGML_ASSERT(ggml_backend_supports_op(device, result));
+        ggml_build_forward_expand(graph, result);
+        ggml_build_forward_expand(control, answer);
+        products.push_back(result);
+        expected.push_back(answer);
+    }
+    ggml_backend_buffer_ptr work(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
+    GGML_ASSERT(work);
+    ggml_tensor invalid = *products.front();
+    invalid.op_params[1] = 3;
+    GGML_ASSERT(!ggml_backend_supports_op(device, &invalid));
+    invalid = *products.front();
+    invalid.data = input->data;
+    GGML_ASSERT(!ggml_backend_supports_op(device, &invalid));
+    invalid = *products.front();
+    ggml_tensor bad = *weight;
+    invalid.src[0] = &bad;
+    ++bad.nb[1];
+    GGML_ASSERT(!ggml_backend_supports_op(device, &invalid));
+    bad = *weight;
+    bad.view_src = weight;
+    GGML_ASSERT(!ggml_backend_supports_op(device, &invalid));
+
+    std::vector<float> actual(n * m);
+    for (int pass = 0; pass < 3; ++pass) {
+        if (pass == 0) {
+            ggml_backend_tensor_set(weight, reference->data, 0, ggml_nbytes(weight));
+        } else if (pass == 2) {
+            auto * first = static_cast<uint8_t *>(reference->data);
+            *first ^= binary ? 1 : 0x40;
+            ggml_backend_tensor_set(weight, first, 0, 1);
+        }
+        for (int i = 0; i < k * m; ++i) {
+            static_cast<float *>(plain->data)[i] = float((i * 13 + (pass != 0) * 7) % 31 - 11) / 8;
+        }
+        if (pass == 0) {
+            auto * data = static_cast<float *>(plain->data);
+            std::fill_n(data, k, 0.0f);
+            // An actual BitNet A8 tie. The FP32 product is exactly -63.5.
+            data[1] = -0.04954286f;
+            data[2] = 0.09908572f;
+        }
+        ggml_backend_tensor_set(input, plain->data, 0, ggml_nbytes(input));
+        GGML_ASSERT(ggml_backend_graph_compute(cpu, control) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(ggml_backend_graph_compute(device, graph) == GGML_STATUS_SUCCESS);
+        for (size_t j = 0; j < products.size(); ++j) {
+            ggml_backend_tensor_get(products[j], actual.data(), 0, ggml_nbytes(products[j]));
+            for (int i = 0; i < m * n; ++i) {
+                GGML_ASSERT(actual[i] == static_cast<float *>(expected[j]->data)[i]);
+            }
+        }
+    }
+    std::printf("XSAI GGUF %s A4/A8 m=%d n=%d k=%d CPU exact, reload and overwrite passed\n",
+                ggml_type_name(type), m, n, k);
+}
+
+#ifdef __riscv
+static void test_lm_head(ggml_backend_t device, ggml_backend_t cpu, int rows, int vocab) {
+    constexpr int k = 2560;
+    ggml_context_ptr weights(ggml_init({4096, nullptr, true}));
+    auto * w = ggml_new_tensor_2d(weights.get(), GGML_TYPE_BF16, k, vocab);
+    ggml_backend_buffer_ptr buffer(ggml_backend_alloc_ctx_tensors(weights.get(), cpu));
+    GGML_ASSERT(buffer);
+    ggml_backend_buffer_set_usage(buffer.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+    std::vector<float> x(k * rows);
+    std::vector<ggml_bf16_t> bf16;
+    const auto * fixture = std::getenv("BITVLA_LM_HEAD_FIXTURE");
+    if (fixture) {
+        const auto read = [fixture](const char * name, void * data, size_t bytes) {
+            std::ifstream f(std::filesystem::path(fixture)/name,std::ios::binary);
+            GGML_ASSERT(f.read(static_cast<char *>(data), bytes) && f.peek() == EOF);
+        };
+        GGML_ASSERT(ggml_backend_buffer_is_host(w->buffer));
+        read("weights.bf16", w->data, ggml_nbytes(w));
+        read("input.f32", x.data(), x.size()*sizeof(float));
+    } else {
+        std::vector<float> fp(k * vocab);
+        for (int j=0; j<vocab; ++j) for (int l=0; l<k; ++l) {
+            fp[j*k+l] = float((j*19+l*13+(j^l))%81-40)/64;
+        }
+        for (int i=0; i<rows; ++i) for (int l=0; l<k; ++l) {
+            x[i*k+l] = float((i*37+l*17+(i^l))%127-63)/128;
+        }
+        bf16.resize(fp.size());
+        ggml_fp32_to_bf16_row(fp.data(),bf16.data(),fp.size());
+        ggml_backend_tensor_set(w,bf16.data(),0,ggml_nbytes(w));
+    }
+
+    const auto reg=ggml_backend_reg_by_name("XSAI");
+    const auto custom=reinterpret_cast<ggml_custom_op_t>(
+        ggml_backend_reg_get_proc_address(reg,"ggml_backend_xsai_lm_head_ame"));
+    GGML_ASSERT(custom);
+    ggml_context_ptr ctx(ggml_init({1 << 20, nullptr, true}));
+    auto * in=ggml_new_tensor_2d(ctx.get(),GGML_TYPE_F32,k,rows);
+    ggml_set_input(in);
+    auto * ref=ggml_mul_mat(ctx.get(),w,in);
+    ggml_set_name(ref,"result_output");
+    ggml_set_output(ref);
+    ggml_tensor * args[]={w,in};
+    auto * candidate=ggml_custom_4d(ctx.get(),GGML_TYPE_F32,vocab,rows,1,1,args,2,custom,1,nullptr);
+    ggml_set_output(candidate);
+    auto * graph=ggml_new_graph(ctx.get());
+    ggml_build_forward_expand(graph,ref);
+    ggml_build_forward_expand(graph,candidate);
+    ggml_backend_t backends[]={device,cpu};
+    ggml_backend_sched_ptr sched(ggml_backend_sched_new(backends,nullptr,2,GGML_DEFAULT_GRAPH_SIZE,false,true));
+    GGML_ASSERT(ggml_backend_sched_alloc_graph(sched.get(),graph));
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(),ref)==cpu);
+    GGML_ASSERT(ggml_backend_sched_get_tensor_backend(sched.get(),candidate)==cpu);
+    ggml_backend_tensor_set(in,x.data(),0,ggml_nbytes(in));
+    std::fprintf(stderr,"LM_HEAD_BEGIN m=%d n=%d k=%d\n",rows,vocab,k);
+    GGML_ASSERT(ggml_backend_sched_graph_compute(sched.get(),graph)==GGML_STATUS_SUCCESS);
+    std::vector<float> a(rows*vocab), b(rows*vocab);
+    ggml_backend_tensor_get(ref,a.data(),0,ggml_nbytes(ref));
+    ggml_backend_tensor_get(candidate,b.data(),0,ggml_nbytes(candidate));
+    float peak=0.f;
+    double err2=0, ref2=0;
+    size_t worst=0;
+    for (size_t i=0; i<a.size(); ++i) {
+        GGML_ASSERT(std::isfinite(a[i]) && std::isfinite(b[i]));
+        const double d=double(a[i])-b[i];
+        if (std::abs(d)>peak) {
+            peak=float(std::abs(d));
+            worst=i;
+        }
+        err2+=d*d;
+        ref2+=double(a[i])*a[i];
+    }
+    const double rel=std::sqrt(err2/ref2);
+    std::printf("LM_HEAD_TEST m=%d n=%d k=%d elements=%zu max_abs=%g rel_l2=%g worst=%zu fixture=%d\n",
+                rows,vocab,k,a.size(),double(peak),rel,worst,int(fixture!=nullptr));
+    if (fixture && vocab==128256) {
+        // Same shifted labels and FP64 logsumexp as the validation scorer.
+        std::ifstream labels(std::filesystem::path(fixture)/"targets.txt");
+        double cpu_nll=0., ame_nll=0., peak_nll=0., peak_target=0.;
+        int changed=0, target;
+        auto score=[vocab](const float * z, int id, int & top) {
+            top=int(std::max_element(z,z+vocab)-z);
+            const double mx=z[top];
+            double sum=0.;
+            for (int j=0; j<vocab; ++j) {
+                sum+=std::exp(double(z[j])-mx);
+            }
+            return mx+std::log(sum)-double(z[id]);
+        };
+        for (int r=0; r<rows; ++r) {
+            GGML_ASSERT((labels >> target) && target>=0 && target<vocab);
+            const float * x0=a.data()+size_t(r)*vocab;
+            const float * x1=b.data()+size_t(r)*vocab;
+            int i0,i1;
+            const auto l0=score(x0,target,i0), l1=score(x1,target,i1);
+            GGML_ASSERT(std::isfinite(l0) && std::isfinite(l1));
+            cpu_nll+=l0;
+            ame_nll+=l1;
+            changed+=i0!=i1;
+            peak_nll=std::max(peak_nll,std::abs(l0-l1));
+            peak_target=std::max(peak_target,std::abs(double(x0[target])-x1[target]));
+            if (r==0 || r==rows/2 || r==rows-1) {
+                std::printf("LM_HEAD_TARGET p=%d target=%d cpu=%.9g ame=%.9g top0=%d top1=%d\n",
+                            r+1,target,x0[target],x1[target],i0,i1);
+            }
+        }
+        labels >> std::ws;
+        GGML_ASSERT(labels.eof());
+        std::printf("LM_HEAD_CE tokens=%d cpu_loss=%.15g ame_loss=%.15g max_nll_delta=%.12g max_target_delta=%.12g top_changed=%d\n",
+                    rows,cpu_nll/rows,ame_nll/rows,peak_nll,peak_target,changed);
+        std::fflush(stdout);
+    }
+    if (fixture) {
+        // Both paths consume the same BF16 values. Allow FP32 reduction-order differences.
+        GGML_ASSERT(peak<=1e-4f && rel<=1e-5);
+    } else {
+        GGML_ASSERT(peak==0.f);
+    }
+}
+#endif
+
 int main() {
     ggml_backend_load_all();
     ggml_backend_ptr device(ggml_backend_init_by_name("XSAI", nullptr));
     ggml_backend_ptr cpu(ggml_backend_init_by_name("CPU", nullptr));
     GGML_ASSERT(device && cpu);
     GGML_ASSERT(!ggml_backend_supports_buft(device.get(), ggml_backend_get_default_buffer_type(cpu.get())));
+    if (std::getenv("BITVLA_TEST_SMALL_M")) {
+        test_bitvla_small_m(device.get(), cpu.get());
+        return 0;
+    }
+#ifdef __riscv
+    if (const auto * shape = std::getenv("BITVLA_TEST_LM_HEAD")) {
+        if (const auto * threads = std::getenv("BITVLA_TEST_LM_HEAD_THREADS")) {
+            const int n_threads = std::atoi(threads);
+            GGML_ASSERT(n_threads > 0);
+            ggml_backend_cpu_set_n_threads(cpu.get(),n_threads);
+        }
+        if (std::strcmp(shape,"vocab-tail")==0) {
+            test_lm_head(device.get(),cpu.get(),3,4104);
+        } else if (std::strcmp(shape,"vlm-tail")==0) {
+            GGML_ASSERT(std::getenv("BITVLA_LM_HEAD_FIXTURE"));
+            test_lm_head(device.get(),cpu.get(),3,5384);
+        } else if (std::strcmp(shape,"pool-pressure")==0) {
+            // Reserve all but 14 MiB to force the 4096 -> 2048 retry.
+            const char * mode=std::getenv("XSAI_ALLOC_MODE");
+            GGML_ASSERT(mode && (std::strcmp(mode,"clab")==0 || std::strcmp(mode,"anon")==0));
+            const size_t mib=size_t{1}<<20;
+            const size_t capacity=std::strcmp(mode,"clab")==0 ? 1024*mib : 2048*mib;
+            ggml_backend_buffer_ptr held(ggml_backend_alloc_buffer(device.get(),capacity-14*mib));
+            GGML_ASSERT(held);
+            test_lm_head(device.get(),cpu.get(),3,4104);
+        } else if (std::strcmp(shape,"llm17")==0) {
+            GGML_ASSERT(std::getenv("BITVLA_LM_HEAD_FIXTURE"));
+            test_lm_head(device.get(),cpu.get(),227,128256);
+        } else if (std::strcmp(shape,"row-tail")==0) {
+            test_lm_head(device.get(),cpu.get(),129,136);
+        } else {
+            GGML_ABORT("unknown LM Head test shape");
+        }
+        return 0;
+    }
+#endif
+    for (auto type : { GGML_TYPE_I2_S, GGML_TYPE_I1_S }) {
+        test_bit_product(device.get(), cpu.get(), type, 5, 131, 1);
+        test_bit_product(device.get(), cpu.get(), type, 128, 513, 3);
+    }
     for (auto type : { GGML_TYPE_Q8_0, GGML_TYPE_BF16, GGML_TYPE_MXFP4 }) {
         test_product(device.get(), cpu.get(), type, 1);
         test_product(device.get(), cpu.get(), type, 128);
     }
+    test_native_attention(device.get(), GGML_FLASH_ATTN_BF16);
+    test_native_attention(device.get(), GGML_FLASH_ATTN_BINARY_KV);
     test_attention(device.get(), 4);
     test_attention(device.get(), 64);
     test_attention(device.get(), 256);

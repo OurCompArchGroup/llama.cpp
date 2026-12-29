@@ -12,6 +12,8 @@ import numpy as np
 
 
 def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
+    if quant_type in (GGMLQuantizationType.I2_S, GGMLQuantizationType.I1_S):
+        raise ValueError(f"{quant_type.name} has tensor-global scale data and no row-wise byte shape")
     block_size, type_size = GGML_QUANT_SIZES[quant_type]
     if shape[-1] % block_size != 0:
         raise ValueError(f"Quantized tensor row size ({shape[-1]}) is not a multiple of {quant_type.name} block size ({block_size})")
@@ -19,6 +21,8 @@ def quant_shape_to_byte_shape(shape: Sequence[int], quant_type: GGMLQuantization
 
 
 def quant_shape_from_byte_shape(shape: Sequence[int], quant_type: GGMLQuantizationType) -> tuple[int, ...]:
+    if quant_type in (GGMLQuantizationType.I2_S, GGMLQuantizationType.I1_S):
+        raise ValueError(f"{quant_type.name} byte shape does not uniquely encode its logical tensor shape")
     block_size, type_size = GGML_QUANT_SIZES[quant_type]
     if shape[-1] % type_size != 0:
         raise ValueError(f"Quantized tensor bytes per row ({shape[-1]}) is not a multiple of {quant_type.name} type size ({type_size})")
@@ -58,10 +62,123 @@ def quantize(data: np.ndarray, qtype: GGMLQuantizationType) -> np.ndarray:
         return data.astype(np.float32, copy=False)
     elif qtype == GGMLQuantizationType.F16:
         return data.astype(np.float16, copy=False)
+    elif qtype == GGMLQuantizationType.I2_S:
+        return quantize_i2_s(data)
+    elif qtype == GGMLQuantizationType.I1_S:
+        return quantize_i1_s(data)
     elif (q := _type_traits.get(qtype)) is not None:
         return q.quantize(data)
     else:
         raise NotImplementedError(f"Quantization for {qtype.name} is not yet implemented")
+
+
+def _quantize_i2_s_array(data: np.ndarray) -> np.ndarray:
+    """Encode ternary weights in llama.cpp's tensor-global-scale I2_S format.
+
+    I2_S is not row-block quantization: all values share one FP32 scale stored
+    in a 32-byte tail.  Its four 32-element groups in each 128-element block
+    are interleaved bitwise, matching ggml's quantize_i2_s().
+    """
+    values = np.asarray(data, dtype=np.float32)
+    if values.size == 0 or values.ndim == 0:
+        raise QuantError(
+            f"I2_S requires a non-empty tensor, got shape {values.shape}"
+        )
+
+    rows = values.reshape((-1, values.shape[-1]))
+    k = rows.shape[-1]
+    row_bytes = ((k + 127) // 128) * 32
+    scale = np.float32(np.max(np.abs(rows)))
+    # A physical tail is read by full-tile kernels, so use zero values rather
+    # than leaving the unused 2-bit lanes as the encoding for -1.
+    padded = np.zeros((rows.shape[0], row_bytes * 4), dtype=np.float32)
+    padded[:, :k] = rows
+    blocks = padded.reshape((-1, 128))
+
+    # GGML I2_S codes: 00 -> -1, 01/11 -> 0, 10 -> +1.  BitVLA's
+    # BitLinear tensors are ternary already; using signs here preserves that
+    # trained representation while recording its tensor-global magnitude.
+    codes = np.where(
+        blocks >= np.float32(1e-6), np.uint8(2),
+        np.where(blocks <= np.float32(-1e-6), np.uint8(0), np.uint8(1)),
+    ).reshape((-1, 4, 32))
+
+    packed = (
+        (codes[:, 0, :] << 6) |
+        (codes[:, 1, :] << 4) |
+        (codes[:, 2, :] << 2) |
+        codes[:, 3, :]
+    ).astype(np.uint8, copy=False).reshape((rows.shape[0], -1))
+
+    # The C implementation writes eight identical FP32 values, reserving a
+    # fixed 32-byte suffix even though only the first one is consumed.
+    return np.concatenate((packed.reshape(-1), np.full(8, scale, dtype=np.float32).view(np.uint8)))
+
+
+def quantize_i2_s(data: np.ndarray | LazyNumpyTensor) -> np.ndarray | LazyNumpyTensor:
+    if isinstance(data, LazyNumpyTensor):
+        def packed_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
+            n_elements = int(np.prod(shape))
+            if n_elements == 0 or len(shape) == 0:
+                raise QuantError(
+                    f"I2_S requires a non-empty tensor, got shape {shape}"
+                )
+            row_bytes = ((shape[-1] + 127) // 128) * 32
+            return (n_elements // shape[-1] * row_bytes + 32,)
+
+        return LazyNumpyTensor._wrap_fn(
+            _quantize_i2_s_array,
+            meta_noop=(np.uint8, packed_shape),
+        )(data)
+
+    return _quantize_i2_s_array(data)
+
+
+def _quantize_i1_s_array(data: np.ndarray) -> np.ndarray:
+    """Encode binary {-s,+s} weights in llama.cpp's I1_S format.
+
+    One sign bit per value, LSB first within each byte; every row is padded to
+    a whole 512-bit (64-byte) panel so the I1PACK8 hardware load can copy a
+    full panel per row.  Padding bits stay 0, which the hardware reads as a
+    zero weight, and the logical tensor-global FP32 scale occupies the same
+    32-byte suffix as I2_S.  A value of exactly zero maps to +1, matching the
+    BitVLA v2 weight quantizer.
+    """
+    values = np.asarray(data, dtype=np.float32)
+    if values.size == 0 or values.ndim == 0:
+        raise QuantError(f"I1_S requires a non-empty tensor, got shape {values.shape}")
+
+    rows = values.reshape((-1, values.shape[-1]))
+    k = rows.shape[-1]
+    row_bytes = ((k + 511) // 512) * 64
+    scale = np.float32(np.max(np.abs(rows)))
+
+    # 注意：padding 位必须保持 0。若先建零填充的 float 行再整体做 `>= 0`，
+    # padding 位会全部变成 1，与 C 端 memset(0) 的布局不一致。
+    bits = np.zeros((rows.shape[0], row_bytes * 8), dtype=np.uint8)
+    bits[:, :k] = (rows >= 0)
+    bits = bits.reshape((rows.shape[0], row_bytes, 8))
+    weights = np.arange(8, dtype=np.uint8)
+    packed = np.bitwise_or.reduce(bits << weights, axis=-1).astype(np.uint8, copy=False)
+
+    return np.concatenate((packed.reshape(-1), np.full(8, scale, dtype=np.float32).view(np.uint8)))
+
+
+def quantize_i1_s(data: np.ndarray | LazyNumpyTensor) -> np.ndarray | LazyNumpyTensor:
+    if isinstance(data, LazyNumpyTensor):
+        def packed_shape(shape: tuple[int, ...]) -> tuple[int, ...]:
+            n_elements = int(np.prod(shape))
+            if n_elements == 0 or len(shape) == 0:
+                raise QuantError(f"I1_S requires a non-empty tensor, got shape {shape}")
+            row_bytes = ((shape[-1] + 511) // 512) * 64
+            return (n_elements // shape[-1] * row_bytes + 32,)
+
+        return LazyNumpyTensor._wrap_fn(
+            _quantize_i1_s_array,
+            meta_noop=(np.uint8, packed_shape),
+        )(data)
+
+    return _quantize_i1_s_array(data)
 
 
 def dequantize(data: np.ndarray, qtype: GGMLQuantizationType) -> np.ndarray:

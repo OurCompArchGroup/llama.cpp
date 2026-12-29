@@ -1,4 +1,5 @@
 #include "llama-model.h"
+#include "bitvla-quant.h"
 #include "ggml-xsai.h"
 
 #include "llama-impl.h"
@@ -13,6 +14,7 @@
 #include "llama-memory-recurrent.h"
 
 #include "ggml-cpp.h"
+#include "ggml-backend.h"
 
 #include "models/models.h"
 
@@ -26,6 +28,11 @@
 #include <regex>
 #include <sstream>
 #include <stdexcept>
+
+extern "C" {
+void dequantize_row_i2_s(const uint8_t * x, float * y, int64_t k, float scale);
+void dequantize_row_i1_s(const uint8_t * x, float * y, int64_t k, float scale);
+}
 
 static uint8_t llama_model_synthetic_skip_alloc_placeholder = 0;
 
@@ -617,7 +624,7 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
         ml.get_key(LLM_KV_ROPE_DIMENSION_COUNT, hparams.n_rot, false);
 
-        if (arch == LLM_ARCH_LLAMA || arch == LLM_ARCH_DECI || arch == LLM_ARCH_FALCON || arch == LLM_ARCH_LLAMA_EMBED) {
+        if (arch == LLM_ARCH_LLAMA || arch == LLM_ARCH_DECI || arch == LLM_ARCH_FALCON || arch == LLM_ARCH_LLAMA_EMBED || arch == LLM_ARCH_BITNET_25) {
             if (hparams.n_rot != hparams.n_embd_head_k) {
                 throw std::runtime_error(format("invalid n_rot: %u, expected %u", hparams.n_rot, hparams.n_embd_head_k));
             }
@@ -1828,6 +1835,27 @@ void llama_model::load_hparams(llama_model_loader & ml) {
 
                 switch (hparams.n_layer) {
                     case 26: type = LLM_TYPE_3B; break;
+                    default: type = LLM_TYPE_UNKNOWN;
+                }
+            } break;
+        case LLM_ARCH_BITNET_25:
+            {
+                std::string recipe;
+                ml.get_key("bitvla.quant_version", recipe, false);
+                hparams.bitvla = !recipe.empty() || std::getenv("BITVLA_QUANT") != nullptr;
+                hparams.bitvla_v2 = bitvla_use_v2(recipe);
+                std::string axis;
+                ml.get_key("bitvla.llm_v_quant_axis", axis, false);
+                hparams.bitvla_v_sequence = bitvla_v_sequence(hparams.bitvla_v2, axis, "BITVLA_LLM_V_QUANT_AXIS");
+                hparams.bitvla_binary_fa = hparams.bitvla && bitvla_binary_fa(hparams.bitvla_v2, "BITVLA_LLM_FA_MODE");
+                hparams.bitvla_direct = hparams.bitvla_binary_fa && hparams.bitvla_v_sequence && bitvla_direct_pack();
+                LLAMA_LOG_INFO("BitVLA recipe=%s llm_v_quant_axis=%s stored=%s kv_bits=%d\n",
+                        hparams.bitvla_v2 ? "v2" : "v1", hparams.bitvla_v_sequence ? "sequence" : "head_dim",
+                        axis.empty() ? "legacy" : axis.c_str(), hparams.bitvla_v2 ? 1 : 32);
+                ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
+
+                switch (hparams.n_layer) {
+                    case 30: type = LLM_TYPE_2B; break;
                     default: type = LLM_TYPE_UNKNOWN;
                 }
             } break;
@@ -5132,6 +5160,49 @@ bool llama_model::load_tensors(llama_model_loader & ml) {
                         layer.ffn_up_scale   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "scale",  i), {1}, TENSOR_NOT_REQUIRED);
                     }
                 } break;
+            case LLM_ARCH_BITNET_25:
+                {
+                    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+
+                    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+                    output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
+
+                    if (output == NULL) {
+                        // BitNet already uses tok_embd for tied logits. Avoid a
+                        // second vocabulary allocation on the output device.
+                        output = tok_embd;
+                    }
+
+                    for (int i = 0; i < n_layer; ++i) {
+                        auto & layer = layers[i];
+
+                        layer.attn_norm     = create_tensor(tn(LLM_TENSOR_ATTN_NORM,     "weight", i), {n_embd}, 0);
+                        layer.attn_sub_norm = create_tensor(tn(LLM_TENSOR_ATTN_SUB_NORM, "weight", i), {n_embd}, 0);
+
+                        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd, n_embd_head_k * n_head}, 0);
+                        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd, n_embd_k_gqa}, 0);
+                        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd, n_embd_v_gqa}, 0);
+                        layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+
+                        layer.bq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "bias", i), {n_embd},     TENSOR_NOT_REQUIRED);
+                        layer.bk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "bias", i), {n_embd_gqa}, TENSOR_NOT_REQUIRED);
+                        layer.bv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "bias", i), {n_embd_gqa}, TENSOR_NOT_REQUIRED);
+                        layer.bo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "bias", i), {n_embd},     TENSOR_NOT_REQUIRED);
+
+                        layer.ffn_norm     = create_tensor(tn(LLM_TENSOR_FFN_NORM,     "weight", i), {n_embd}, 0);
+                        layer.ffn_sub_norm = create_tensor(tn(LLM_TENSOR_FFN_SUB_NORM, "weight", i), {n_ff}, 0);
+
+                        layer.rope_freqs = create_tensor(tn(LLM_TENSOR_ROPE_FREQS, "weight"), {n_rot/2}, TENSOR_NOT_REQUIRED | (i != 0 ? TENSOR_DUPLICATED : 0));
+
+                        layer.ffn_gate = create_tensor(tn(LLM_TENSOR_FFN_GATE, "weight", i), {n_embd, n_ff}, 0);
+                        layer.ffn_down = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "weight", i), {n_ff, n_embd}, 0);
+                        layer.ffn_up   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "weight", i), {n_embd, n_ff}, 0);
+
+                        layer.ffn_gate_b = create_tensor(tn(LLM_TENSOR_FFN_GATE, "bias", i), {n_ff},   TENSOR_NOT_REQUIRED);
+                        layer.ffn_down_b = create_tensor(tn(LLM_TENSOR_FFN_DOWN, "bias", i), {n_embd}, TENSOR_NOT_REQUIRED);
+                        layer.ffn_up_b   = create_tensor(tn(LLM_TENSOR_FFN_UP,   "bias", i), {n_ff},   TENSOR_NOT_REQUIRED);
+                    }
+                } break;
             case LLM_ARCH_T5:
                 {
                     const auto n_rel_attn_bkts = hparams.n_rel_attn_bkts;
@@ -8031,6 +8102,7 @@ ggml_cgraph * llama_model::build_graph(const llm_graph_params & params) const {
                 llm = std::make_unique<llm_build_glm4_moe>(*this, params);
             } break;
         case LLM_ARCH_BITNET:
+        case LLM_ARCH_BITNET_25:
             {
                 llm = std::make_unique<llm_build_bitnet>(*this, params);
             } break;
@@ -8313,6 +8385,61 @@ int32_t llama_model_n_swa(const llama_model * model) {
     return model->hparams.n_swa;
 }
 
+int32_t llama_model_get_token_embedding(
+        const llama_model * model,
+              llama_token   token,
+                    float * embedding) {
+    if (!model || !embedding || !model->tok_embd || token < 0 || token >= model->tok_embd->ne[1]) {
+        return 1;
+    }
+
+    const ggml_tensor * tensor = model->tok_embd;
+    const int64_t n_embd = tensor->ne[0];
+    const int64_t n_embd_inp = model->hparams.n_embd_inp();
+    if (n_embd <= 0 || n_embd > n_embd_inp) {
+        return 1;
+    }
+
+    const size_t row_size = ggml_row_size(tensor->type, n_embd);
+    std::vector<uint8_t> row(row_size);
+    ggml_backend_tensor_get(tensor, row.data(), (size_t) token * tensor->nb[1], row_size);
+
+    switch (tensor->type) {
+        case GGML_TYPE_F32:
+            std::memcpy(embedding, row.data(), (size_t) n_embd * sizeof(float));
+            break;
+        case GGML_TYPE_F16:
+            ggml_fp16_to_fp32_row((const ggml_fp16_t *) row.data(), embedding, n_embd);
+            break;
+        case GGML_TYPE_BF16:
+            ggml_bf16_to_fp32_row((const ggml_bf16_t *) row.data(), embedding, n_embd);
+            break;
+        case GGML_TYPE_I2_S:
+        case GGML_TYPE_I1_S:
+            {
+                float scale;
+                const size_t scale_offset = ggml_row_size(tensor->type, tensor->ne[0]) * (size_t) ggml_nrows(tensor);
+                ggml_backend_tensor_get(tensor, &scale, scale_offset, sizeof(scale));
+                if (tensor->type == GGML_TYPE_I1_S) {
+                    dequantize_row_i1_s(row.data(), embedding, n_embd, scale);
+                } else {
+                    dequantize_row_i2_s(row.data(), embedding, n_embd, scale);
+                }
+            } break;
+        default:
+            {
+                const ggml_type_traits * traits = ggml_get_type_traits(tensor->type);
+                if (!traits->to_float) {
+                    return 2;
+                }
+                traits->to_float(row.data(), embedding, n_embd);
+            } break;
+    }
+
+    std::fill(embedding + n_embd, embedding + n_embd_inp, 0.0f);
+    return 0;
+}
+
 uint32_t llama_model_n_cls_out(const struct llama_model * model) {
     return model->hparams.n_cls_out;
 }
@@ -8415,6 +8542,7 @@ llama_rope_type llama_model_rope_type(const llama_model * model) {
         case LLM_ARCH_NOMIC_BERT_MOE:
         case LLM_ARCH_STABLELM:
         case LLM_ARCH_BITNET:
+        case LLM_ARCH_BITNET_25:
         case LLM_ARCH_QWEN:
         case LLM_ARCH_QWEN2:
         case LLM_ARCH_DREAM:

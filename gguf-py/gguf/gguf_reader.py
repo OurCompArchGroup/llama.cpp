@@ -326,7 +326,20 @@ class GGUFReader:
             n_elems = int(np.prod(dims))
             np_dims = tuple(reversed(dims.tolist()))
             block_size, type_size = GGML_QUANT_SIZES[ggml_type]
-            n_bytes = n_elems * type_size // block_size
+            if ggml_type == GGMLQuantizationType.I2_S:
+                if dims.size == 0 or n_elems <= 0:
+                    raise ValueError(f"Invalid I2_S tensor shape {tuple(dims)}")
+                n_rows = n_elems // int(dims[0])
+                row_bytes = ((int(dims[0]) + 127) // 128) * 32
+                n_bytes = n_rows * row_bytes + 32
+            elif ggml_type == GGMLQuantizationType.I1_S:
+                if dims.size == 0 or n_elems <= 0:
+                    raise ValueError(f"Invalid I1_S tensor shape {tuple(dims)}")
+                n_rows = n_elems // int(dims[0])
+                row_bytes = ((int(dims[0]) + 511) // 512) * 64
+                n_bytes = n_rows * row_bytes + 32
+            else:
+                n_bytes = n_elems * type_size // block_size
             data_offs = int(start_offs + offset_tensor[0])
             item_type: npt.DTypeLike
             if ggml_type == GGMLQuantizationType.F16:
@@ -353,7 +366,10 @@ class GGUFReader:
             else:
                 item_count = n_bytes
                 item_type = np.uint8
-                np_dims = quant_shape_to_byte_shape(np_dims, ggml_type)
+                if ggml_type in (GGMLQuantizationType.I2_S, GGMLQuantizationType.I1_S):
+                    np_dims = (n_bytes,)
+                else:
+                    np_dims = quant_shape_to_byte_shape(np_dims, ggml_type)
             tensors.append(ReaderTensor(
                 name = tensor_name,
                 tensor_type = ggml_type,

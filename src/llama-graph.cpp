@@ -1,4 +1,5 @@
 #include "llama-graph.h"
+#include "bitvla-kv.h"
 #include "llama-model.h"
 
 #include "llama-impl.h"
@@ -388,6 +389,9 @@ void llm_graph_input_attn_no_cache::set_input(const llama_ubatch * ubatch) {
 void llm_graph_input_attn_kv::set_input(const llama_ubatch * ubatch) {
     mctx->set_input_k_idxs(self_k_idxs, ubatch);
     mctx->set_input_v_idxs(self_v_idxs, ubatch);
+    if (v_occupied) {
+        mctx->set_input_v_occupied(v_occupied, ubatch);
+    }
 
     mctx->set_input_kq_mask(self_kq_mask, ubatch, cparams.causal_attn);
 }
@@ -1623,19 +1627,25 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         }
 
         // this can happen when KV cache is not used (e.g. an embedding model with non-causal attn)
-        if (k->type == GGML_TYPE_F32) {
+        const bool native_kv = hparams.bitvla && (!hparams.bitvla_v2 || hparams.bitvla_v_sequence)
+                            && k->type == GGML_TYPE_F32 && v->type == GGML_TYPE_F32;
+        if (!native_kv && k->type == GGML_TYPE_F32) {
             k = ggml_cast(ctx0, k, GGML_TYPE_F16);
         }
 
-        if (v->type == GGML_TYPE_F32) {
+        if (!native_kv && v->type == GGML_TYPE_F32) {
             v = ggml_cast(ctx0, v, GGML_TYPE_F16);
         }
 
         cur = ggml_flash_attn_ext(ctx0, q, k, v, kq_mask, kq_scale, hparams.f_max_alibi_bias,
                                   hparams.attn_soft_cap ? hparams.f_attn_logit_softcapping : 0.0f);
-        cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
-
+        if (native_kv) {
+            ggml_flash_attn_ext_set_mode(cur, hparams.bitvla_binary_fa ? GGML_FLASH_ATTN_BINARY_KV : GGML_FLASH_ATTN_BF16);
+        } else if (hparams.bitvla && il == 0) {
+            LLAMA_LOG_WARN("BitVLA FA fallback to generic attention (legacy V axis or non-F32 cache)\n");
+        }
         ggml_flash_attn_ext_add_sinks(cur, sinks);
+        cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
         ggml_flash_attn_ext_set_prec (cur, GGML_PREC_F32);
 
         if (v_mla) {
@@ -1817,6 +1827,10 @@ static std::unique_ptr<llm_graph_input_attn_kv> build_attn_inp_kv_impl(
 
         inp->self_k_idxs = mctx_cur->build_input_k_idxs(ctx0, ubatch);
         inp->self_v_idxs = mctx_cur->build_input_v_idxs(ctx0, ubatch);
+        if (hparams.bitvla_v_sequence) {
+            inp->v_occupied = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_kv, 1, 1, n_stream);
+            ggml_set_input(inp->v_occupied);
+        }
 
         inp->self_kq_mask = ggml_new_tensor_4d(ctx0, GGML_TYPE_F32, n_kv, n_tokens/n_stream, 1, n_stream);
         ggml_set_input(inp->self_kq_mask);
@@ -1831,6 +1845,10 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
+    if (arch == LLM_ARCH_BITNET_25 && hparams.bitvla_direct && cparams.flash_attn && bitvla_xsai_backend(sched)) {
+        inp->raw_kv = mctx_cur->get_k(ctx0, 0)->type == GGML_TYPE_F32 &&
+                      mctx_cur->get_v(ctx0, 0)->type == GGML_TYPE_F32;
+    }
 
     return (llm_graph_input_attn_kv *) res->add_input(std::move(inp));
 }
@@ -1872,8 +1890,35 @@ ggml_tensor * llm_graph_context::build_attn(
     ggml_tensor * q = q_cur;
     ggml_tensor * k = mctx_cur->get_k(ctx0, il);
     ggml_tensor * v = mctx_cur->get_v(ctx0, il);
+    ggml_tensor * cur = nullptr;
+    if (inp->raw_kv) {
+        if (!kq_b && !sinks && !v_mla && !hparams.attn_soft_cap && hparams.f_max_alibi_bias == 0) {
+            cur = bitvla_direct_attention(ctx0, sched, q, k, v, kq_mask, inp->v_occupied, kq_scale);
+        }
+        if (cur) {
+            cb(cur, LLAMA_TENSOR_NAME_FATTN, il);
+            cur = ggml_reshape_2d(ctx0, cur, cur->ne[0]*cur->ne[1], cur->ne[2]);
+            ggml_build_forward_expand(gf, cur);
+        } else {
+            // The cache remains raw for this model even on a shape fallback.
+            ggml_tensor * scale;
+            k = bitvla_kv_sign_quant(ctx0, ggml_cont(ctx0, k), scale);
+            if (il == 0) {
+                LLAMA_LOG_WARN("BitVLA direct packing unavailable, quantizing cached K/V in the graph\n");
+            }
+        }
+    }
+    if (!cur && inp->v_occupied) {
+        ggml_tensor * scale;
+        v = bitvla_sequence_v(ctx0, v, v->nb[1] > v->nb[2], scale, inp->v_occupied);
+        cb(scale, "Vscale", il);
+        // The transposed cache view is strided. Name its contiguous [S,D,H,B] source for dumps.
+        cb(cparams.flash_attn ? v : v->src[0], "Vhistory", il);
+    }
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    if (!cur) {
+        cur = build_attn_mha(q, k, v, kq_b, kq_mask, sinks, v_mla, kq_scale, il);
+    }
     cb(cur, "kqv_out", il);
 
     if (wo) {

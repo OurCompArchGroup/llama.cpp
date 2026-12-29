@@ -201,6 +201,7 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             }
         }
     }
+    BitActivation bits;
 #ifdef GGML_XSAI_FUSED_Q8
     ActivationCache activation;
 #if defined(AM_XSAI) && defined(__riscv_vector)
@@ -212,6 +213,12 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
         auto * op = ggml_graph_node(graph, index);
         if (!(op->flags & GGML_TENSOR_FLAG_COMPUTE) || metadata(op) || ggml_is_empty(op)) {
             continue;
+        }
+        // Only consecutive packed projections may share a quantized source.
+        // Drop it before other writers, including fused multi-node operations.
+        if (op->op != GGML_OP_MUL_MAT || !packed_type(op->src[0]->type) ||
+            (bits.source && !disjoint(op, bits.source))) {
+            bits = {};
         }
         const auto buffer = op->view_src ? op->view_src->buffer : op->buffer;
         if (buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
@@ -417,7 +424,7 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             }
         }
 #endif
-        if (!(op->op == GGML_OP_MUL_MAT ? matmul(op) : compute_op(op))) {
+        if (!(op->op == GGML_OP_MUL_MAT ? matmul(op, nullptr, &bits) : compute_op(op))) {
             GGML_LOG_ERROR("XSAI: failed to execute %s (%s)\n", op->name, ggml_op_desc(op));
             return GGML_STATUS_FAILED;
         }
@@ -442,7 +449,14 @@ static ggml_backend_t init_backend(ggml_backend_dev_t device, const char *) {
         backend->guid = &guid;
         backend->device = device;
         backend->iface.get_name = [](ggml_backend_t) { return "XSAI"; };
-        backend->iface.free = [](ggml_backend_t instance) { delete instance; };
+        backend->iface.free = [](ggml_backend_t instance) {
+            if (std::getenv("GGML_XSAI_BIT_TRACE")) {
+                const auto stats = xsai_pool_stats();
+                GGML_LOG_INFO("XSAI_POOL peak=%zu capacity=%zu live=%zu physical=%d\n",
+                              stats.peak_bytes, stats.capacity, stats.live_bytes, int(xsai_pool_phys_contiguous()));
+            }
+            delete instance;
+        };
         backend->iface.graph_compute = graph_compute;
     }
     return backend;
@@ -492,6 +506,11 @@ ggml_backend_reg_t ggml_backend_xsai_reg(void) {
         };
         result.iface.get_device = ggml::xsai_backend::get_device;
         result.iface.get_proc_address = [](ggml_backend_reg_t, const char * name) -> void * {
+#if defined(__riscv)
+            if (std::strcmp(name, "ggml_backend_xsai_lm_head_ame") == 0) {
+                return reinterpret_cast<void *>(ggml::xsai_backend::lm_head_ame);
+            }
+#endif
             if (std::strcmp(name, "ggml_backend_xsai_quantize_q8") == 0) {
                 return reinterpret_cast<void *>(ggml_backend_xsai_quantize_q8);
             }

@@ -2,6 +2,7 @@
 
 #include "ggml-cpu.h"
 #include "ggml-impl.h"
+#include "ggml-quants.h"
 #include "binary-ops.h"
 #include "ggml.h"
 #include "unary-ops.h"
@@ -10,7 +11,28 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+
 #include <vector>
+
+// BitVLA weight types: row-local packing plus one FP32 scale for the whole
+// tensor, stored in a 32-byte suffix after the last row.
+static inline bool ggml_is_i_s(enum ggml_type type) {
+    return type == GGML_TYPE_I2_S || type == GGML_TYPE_I1_S;
+}
+
+static inline float ggml_i_s_scale(const ggml_tensor * tensor) {
+    const uint8_t * base = (const uint8_t *) tensor->data;
+    const size_t packed_bytes_total = ggml_row_size(tensor->type, tensor->ne[0]) * ggml_nrows(tensor);
+    return *(const float *) (base + packed_bytes_total);
+}
+
+static inline void ggml_dequantize_row_i_s(enum ggml_type type, const uint8_t * x, float * y, int64_t k, float scale) {
+    if (type == GGML_TYPE_I1_S) {
+        dequantize_row_i1_s(x, y, k, scale);
+    } else {
+        dequantize_row_i2_s(x, y, k, scale);
+    }
+}
 
 // ggml_compute_forward_dup
 
@@ -482,7 +504,42 @@ static void ggml_compute_forward_dup_from_q(
     GGML_TENSOR_BINARY_OP_LOCALS
 
     const ggml_type type = src0->type;
-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_is_i_s(type) ? NULL : ggml_get_type_traits(type)->to_float;
+    const float i_s_scale = ggml_is_i_s(type) ? ggml_i_s_scale(src0) : 0.0f;
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    if (ggml_is_i_s(type)) {
+        const int64_t row_elems = ne00;
+        const int64_t nr = ggml_nrows(src0);
+
+        // I2_S is packed per source row with one scale for the whole tensor.
+        // The generic block-wise dup path is not valid for this layout.
+        GGML_ASSERT(ggml_is_contiguous(dst) || (ne10 == ne00 && ne11 == ne01 && ne12 == ne02 && ne13 == ne03));
+
+        const int dr = (nr + nth - 1)/nth;
+        const int ir0 = dr*ith;
+        const int ir1 = MIN(ir0 + dr, nr);
+
+        for (int64_t ir = ir0; ir < ir1; ++ir) {
+            const int64_t i03 = ir/(ne02*ne01);
+            const int64_t i02 = (ir - i03*ne02*ne01)/ne01;
+            const int64_t i01 = ir - i03*ne02*ne01 - i02*ne01;
+
+            const int64_t i = ir * row_elems;
+            const int64_t i13 = i/(ne10 * ne11 * ne12);
+            const int64_t i12 = (i - i13*ne10*ne11*ne12) / (ne10*ne11);
+            const int64_t i11 = (i - i13*ne10*ne11*ne12 - i12*ne10*ne11) / ne10;
+            const int64_t i10 = i - i13*ne10*ne11*ne12 - i12*ne10*ne11 - i11*ne10;
+
+            const uint8_t * src0_row = (const uint8_t *) ((const char *) src0->data + i01*nb01 + i02*nb02 + i03*nb03);
+            float * dst_row = (float *) ((char *) dst->data + i10*nb10 + i11*nb11 + i12*nb12 + i13*nb13);
+
+            ggml_dequantize_row_i_s(type, src0_row, dst_row, row_elems, i_s_scale);
+        }
+
+        return;
+    }
 
     size_t qk = ggml_blck_size(type);
     const int64_t nr = ggml_nelements(src1) / qk;
@@ -491,9 +548,6 @@ static void ggml_compute_forward_dup_from_q(
     GGML_ASSERT(nb10 == ggml_type_size(dst->type));
     // must either have first dimension large enough to hold a row, or fully contiguous
     GGML_ASSERT((ne10 % qk) == 0 || ggml_is_contiguous(dst));
-
-    const int ith = params->ith;
-    const int nth = params->nth;
 
     const int dr = (nr + nth - 1)/nth;
 
@@ -593,8 +647,9 @@ static void ggml_compute_forward_add_q_f32(
 
     const ggml_type type = src0->type;
     const ggml_type dtype = dst->type;
-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_is_i_s(type) ? NULL : ggml_get_type_traits(type)->to_float;
     ggml_from_float_t const quantize_row_q = ggml_get_type_traits_cpu(dtype)->from_float;
+    const float i_s_scale = ggml_is_i_s(type) ? ggml_i_s_scale(src0) : 0.0f;
 
     // we don't support permuted src0 or src1
     GGML_ASSERT(nb00 == ggml_type_size(type));
@@ -639,7 +694,11 @@ static void ggml_compute_forward_add_q_f32(
         assert(ne00 % 32 == 0);
 
         // unquantize row from src0 to temp buffer
-        dequantize_row_q(src0_row, wdata, ne00);
+        if (ggml_is_i_s(type)) {
+            ggml_dequantize_row_i_s(type, (const uint8_t *) src0_row, wdata, ne00, i_s_scale);
+        } else {
+            dequantize_row_q(src0_row, wdata, ne00);
+        }
         // add src1
         ggml_vec_acc_f32(ne00, wdata, src1_row);
         // quantize row to dst
@@ -936,8 +995,9 @@ static void ggml_compute_forward_add1_q_f32(
     GGML_TENSOR_UNARY_OP_LOCALS
 
     const ggml_type type = src0->type;
-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_is_i_s(type) ? NULL : ggml_get_type_traits(type)->to_float;
     ggml_from_float_t const quantize_row_q = ggml_get_type_traits_cpu(type)->from_float;
+    const float i_s_scale = ggml_is_i_s(type) ? ggml_i_s_scale(src0) : 0.0f;
 
     // we don't support permuted src0
     GGML_ASSERT(nb00 == ggml_type_size(type));
@@ -972,7 +1032,11 @@ static void ggml_compute_forward_add1_q_f32(
         assert(ne0 % 32 == 0);
 
         // unquantize row from src0 to temp buffer
-        dequantize_row_q(src0_row, wdata, ne0);
+        if (ggml_is_i_s(type)) {
+            ggml_dequantize_row_i_s(type, (const uint8_t *) src0_row, wdata, ne0, i_s_scale);
+        } else {
+            dequantize_row_q(src0_row, wdata, ne0);
+        }
         // add src1
         ggml_vec_acc1_f32(ne0, wdata, v);
         // quantize row to dst
@@ -4181,7 +4245,8 @@ static void ggml_compute_forward_out_prod_q_f32(
     const int nth = params->nth;
 
     const ggml_type type = src0->type;
-    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_is_i_s(type) ? NULL : ggml_get_type_traits(type)->to_float;
+    const float i_s_scale = ggml_is_i_s(type) ? ggml_i_s_scale(src0) : 0.0f;
 
     GGML_ASSERT(ne02 == ne12);
     GGML_ASSERT(ne03 == ne13);
@@ -4251,7 +4316,11 @@ static void ggml_compute_forward_out_prod_q_f32(
             float * s1 = (float *) ((char *) src1->data + (i1*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
             float * d  = (float *) ((char *)  dst->data + (          i1*nb1 + i2*nb2 + i3*nb3));
 
-            dequantize_row_q(s0, wdata, ne0);
+            if (ggml_is_i_s(type)) {
+                ggml_dequantize_row_i_s(type, (const uint8_t *) s0, wdata, ne0, i_s_scale);
+            } else {
+                dequantize_row_q(s0, wdata, ne0);
+            }
             ggml_vec_mad_f32(ne0, d, wdata, *s1);
         }
     }
@@ -4630,6 +4699,47 @@ static void ggml_compute_forward_get_rows_q(
     }
 }
 
+static void ggml_compute_forward_get_rows_i2_s(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_TENSOR_BINARY_OP_LOCALS
+
+    const int64_t nc = ne00;
+    const int64_t nr = ggml_nelements(src1);
+
+    assert(ne0  == nc);
+    assert(ne02 == ne11);
+    assert(ggml_nrows(dst) == nr);
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int dr = (nr + nth - 1)/nth;
+    const int ir0 = dr*ith;
+    const int ir1 = MIN(ir0 + dr, nr);
+
+    const uint8_t * base = (const uint8_t *) src0->data;
+    const size_t packed_bytes_total = ggml_row_size(src0->type, src0->ne[0]) * ggml_nrows(src0);
+    const float scale = *(const float *) (base + packed_bytes_total);
+
+    for (int64_t i = ir0; i < ir1; ++i) {
+        const int64_t i12 = i/(ne11*ne10);
+        const int64_t i11 = (i - i12*ne11*ne10)/ne10;
+        const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+        const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+
+        GGML_ASSERT(i01 >= 0 && i01 < ne01);
+
+        ggml_dequantize_row_i_s(src0->type,
+            (const uint8_t *) ((const char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
+            (float *) ((char *) dst->data + i10*nb1 + i11*nb2 + i12*nb3), nc, scale);
+    }
+}
+
 static void ggml_compute_forward_get_rows_f16(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -4785,6 +4895,11 @@ void ggml_compute_forward_get_rows(
         case GGML_TYPE_IQ2_S:
             {
                 ggml_compute_forward_get_rows_q(params, dst);
+            } break;
+        case GGML_TYPE_I2_S:
+        case GGML_TYPE_I1_S:
+            {
+                ggml_compute_forward_get_rows_i2_s(params, dst);
             } break;
         case GGML_TYPE_F16:
             {
@@ -5494,6 +5609,8 @@ void ggml_compute_forward_clamp(
             {
                 ggml_compute_forward_clamp_f16(params, dst);
             } break;
+        case GGML_TYPE_I1_S:
+        case GGML_TYPE_I2_S:
         case GGML_TYPE_BF16:
         case GGML_TYPE_Q4_0:
         case GGML_TYPE_Q4_1:
@@ -6205,6 +6322,82 @@ static void ggml_compute_forward_im2col_f16(
     }
 }
 
+// ggml_compute_forward_im2col_bf16
+// src0: kernel [OC, IC, KH, KW]
+// src1: image [N, IC, IH, IW]
+// dst:  result [N, OH, OW, IC*KH*KW]
+static void ggml_compute_forward_im2col_bf16(
+        const ggml_compute_params * params,
+              ggml_tensor * dst) {
+
+    const ggml_tensor * src0 = dst->src[0];
+    const ggml_tensor * src1 = dst->src[1];
+
+    GGML_ASSERT(src0->type == GGML_TYPE_BF16);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT( dst->type == GGML_TYPE_BF16);
+
+    GGML_TENSOR_BINARY_OP_LOCALS;
+
+    const int32_t s0 = ((const int32_t *)(dst->op_params))[0];
+    const int32_t s1 = ((const int32_t *)(dst->op_params))[1];
+    const int32_t p0 = ((const int32_t *)(dst->op_params))[2];
+    const int32_t p1 = ((const int32_t *)(dst->op_params))[3];
+    const int32_t d0 = ((const int32_t *)(dst->op_params))[4];
+    const int32_t d1 = ((const int32_t *)(dst->op_params))[5];
+    const bool is_2D = ((const int32_t *)(dst->op_params))[6] == 1;
+
+    const int ith = params->ith;
+    const int nth = params->nth;
+
+    const int64_t N  = is_2D ? ne13 : ne12;
+    const int64_t IC = is_2D ? ne12 : ne11;
+    const int64_t IH = is_2D ? ne11 : 1;
+    const int64_t IW = ne10;
+
+    const int64_t KH = is_2D ? ne01 : 1;
+    const int64_t KW = ne00;
+
+    const int64_t OH = is_2D ? ne2 : 1;
+    const int64_t OW = ne1;
+
+    int ofs0 = is_2D ? nb13 : nb12;
+    int ofs1 = is_2D ? nb12 : nb11;
+
+    GGML_ASSERT(nb00 == sizeof(ggml_bf16_t));
+    GGML_ASSERT(nb10 == sizeof(float));
+
+    // im2col: [N, IC, IH, IW] => [N, OH, OW, IC*KH*KW]
+    {
+        ggml_bf16_t * const wdata = (ggml_bf16_t *) dst->data;
+        const ggml_bf16_t zero = GGML_FP32_TO_BF16(0.0f);
+
+        for (int64_t in = 0; in < N; in++) {
+            for (int64_t ioh = 0; ioh < OH; ioh++) {
+                for (int64_t iow = 0; iow < OW; iow++) {
+                    for (int64_t iic = ith; iic < IC; iic += nth) {
+                        ggml_bf16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW);
+                        const float * const src_data = (float *)((char *) src1->data + in*ofs0 + iic*ofs1);
+
+                        for (int64_t ikh = 0; ikh < KH; ikh++) {
+                            for (int64_t ikw = 0; ikw < KW; ikw++) {
+                                const int64_t iiw = iow*s0 + ikw*d0 - p0;
+                                const int64_t iih = ioh*s1 + ikh*d1 - p1;
+
+                                if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
+                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = zero;
+                                } else {
+                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_FP32_TO_BF16(src_data[iih*IW + iiw]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 void ggml_compute_forward_im2col(
         const ggml_compute_params * params,
               ggml_tensor * dst) {
@@ -6213,13 +6406,17 @@ void ggml_compute_forward_im2col(
             {
                 ggml_compute_forward_im2col_f16(params, dst);
             } break;
+        case GGML_TYPE_BF16:
+            {
+                ggml_compute_forward_im2col_bf16(params, dst);
+            } break;
         case GGML_TYPE_F32:
             {
                 ggml_compute_forward_im2col_f32(params, dst);
             } break;
         default:
             {
-                GGML_ABORT("fatal error");
+                GGML_ABORT("unsupported im2col type: %s", ggml_type_name(dst->type));
             }
     }
 }

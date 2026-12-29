@@ -1498,17 +1498,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
 
+    const bool trace = getenv("GGML_SCHED_TRACE") != nullptr;
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
 
+        const int64_t transfer_start = trace ? ggml_time_us() : 0;
+        size_t transfer_bytes = 0;
         // copy the input tensors to the split backend
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, split->inputs[input_id]);
             struct ggml_tensor * input = split->inputs[input_id];
             struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
 
+            if (trace) {
+                transfer_bytes += ggml_nbytes(input);
+            }
             if (input->flags & GGML_TENSOR_FLAG_INPUT) {
                 // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
                 if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
@@ -1626,6 +1632,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        const int64_t compute_start = trace ? ggml_time_us() : 0;
         if (!sched->callback_eval) {
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
             if (ec != GGML_STATUS_SUCCESS) {
@@ -1665,6 +1672,23 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
+        if (trace) {
+            // Explicitly measure completion of each split only when profiling.
+            ggml_backend_synchronize(split_backend);
+            const auto end = ggml_time_us();
+            GGML_LOG_INFO("GGML_SPLIT device=%s copies=%d bytes=%zu transfer_us=%lld compute_us=%lld\n",
+                          ggml_backend_name(split_backend), split->n_inputs, transfer_bytes,
+                          (long long) (compute_start - transfer_start), (long long) (end - compute_start));
+            for (int j = 0; j < split->graph.n_nodes; ++j) {
+                const auto * node = split->graph.nodes[j];
+                if (node->flags & GGML_TENSOR_FLAG_COMPUTE) {
+                    GGML_LOG_INFO("GGML_OP_TRACE device=%s op=%s name=%s input=%s type=%s\n",
+                                  ggml_backend_name(split_backend), ggml_op_desc(node), node->name,
+                                  node->src[0] ? node->src[0]->name : "-",
+                                  node->src[0] ? ggml_type_name(node->src[0]->type) : "-");
+                }
+            }
+        }
         // record the event of this copy
         if (split->n_inputs > 0) {
             if (sched->events[split_backend_id][sched->cur_copy] != NULL) {

@@ -2270,6 +2270,135 @@ void dequantize_row_tq2_0(const block_tq2_0 * GGML_RESTRICT x, float * GGML_REST
     }
 }
 
+size_t quantize_i2_s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix) {
+    GGML_UNUSED(imatrix);
+
+    GGML_ASSERT(nrow > 0);
+    GGML_ASSERT(n_per_row > 0);
+
+    const int64_t n = nrow * n_per_row;
+    uint8_t * out = (uint8_t *) dst;
+    const size_t row_size = ggml_row_size(GGML_TYPE_I2_S, n_per_row);
+
+    double max = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        max = MAX(max, fabs((double) src[i]));
+    }
+
+    const float scale = (float) max;
+    // Code 01 denotes zero.  Initialize every complete row-local block with
+    // it so the physical tail of a partial final block is safe for kernels
+    // that consume a full K tile.
+    memset(out, 0x55, (size_t) nrow * row_size);
+
+    for (int64_t row = 0; row < nrow; ++row) {
+        uint8_t * row_out = out + (size_t) row * row_size;
+        const float * row_src = src + row * n_per_row;
+        for (int64_t blk = 0; blk < (n_per_row + 127) / 128; ++blk) {
+            const int64_t row_offset = blk * 128;
+            const int64_t valid = MIN((int64_t) 128, n_per_row - row_offset);
+            for (int64_t j = 0; j < valid; ++j) {
+                const int group_idx = (int) (j / 32);
+                const int group_pos = (int) (j % 32);
+                const float v = row_src[row_offset + j];
+                uint8_t q = 1;
+                if (fabsf(v) >= 1e-6f) {
+                    q = (v * scale > 0.0f) ? 2 : 0;
+                }
+                const uint8_t shift = (uint8_t) (6 - 2 * group_idx);
+                const uint8_t mask = (uint8_t) (0x3u << shift);
+                uint8_t * packed = &row_out[blk * 32 + group_pos];
+                *packed = (uint8_t) ((*packed & ~mask) | (q << shift));
+            }
+        }
+    }
+
+    float * scale_ptr = (float *) (out + (size_t) nrow * row_size);
+    scale_ptr[0] = scale;
+    for (int i = 1; i < 8; ++i) {
+        scale_ptr[i] = scale;
+    }
+
+    return (size_t) nrow * row_size + 32;
+}
+
+void dequantize_row_i2_s(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, float scale) {
+    static const float map2bit[4] = { -1.0f, 0.0f, +1.0f, 0.0f };
+
+    int64_t done = 0;
+    while (done < k) {
+        const int64_t blk_e = (k - done >= 128) ? 128 : (k - done);
+        const int64_t cols0 = blk_e >= 32  ? 32 : blk_e;
+        const int64_t cols1 = blk_e >= 64  ? 32 : MAX(0, blk_e - 32);
+        const int64_t cols2 = blk_e >= 96  ? 32 : MAX(0, blk_e - 64);
+        const int64_t cols3 = blk_e >= 128 ? 32 : MAX(0, blk_e - 96);
+
+        for (int gp = 0; gp < 32; ++gp) {
+            const uint8_t b = x[gp];
+            const uint8_t c0 = (b >> 6) & 0x3;
+            const uint8_t c1 = (b >> 4) & 0x3;
+            const uint8_t c2 = (b >> 2) & 0x3;
+            const uint8_t c3 = (b >> 0) & 0x3;
+
+            if (gp < cols0) y[done + 0*32 + gp] = scale * map2bit[c0];
+            if (gp < cols1) y[done + 1*32 + gp] = scale * map2bit[c1];
+            if (gp < cols2) y[done + 2*32 + gp] = scale * map2bit[c2];
+            if (gp < cols3) y[done + 3*32 + gp] = scale * map2bit[c3];
+        }
+
+        x += 32;
+        done += blk_e;
+    }
+}
+
+size_t quantize_i1_s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, int64_t nrow, int64_t n_per_row, const float * imatrix) {
+    GGML_UNUSED(imatrix);
+
+    GGML_ASSERT(nrow > 0);
+
+    const int64_t n = nrow * n_per_row;
+    uint8_t * out = (uint8_t *) dst;
+    const size_t row_size = ggml_row_size(GGML_TYPE_I1_S, n_per_row);
+
+    double max = 0.0;
+    for (int64_t i = 0; i < n; ++i) {
+        max = MAX(max, fabs((double) src[i]));
+    }
+
+    const float scale = (float) max;
+    // A zero bit encodes "no contribution" in the I1PACK8 hardware format.
+    // Padding is therefore left at zero so a full 512-bit panel load of a
+    // short row behaves like a zero weight tail.
+    memset(out, 0, (size_t) nrow * row_size);
+
+    for (int64_t row = 0; row < nrow; ++row) {
+        uint8_t * row_out = out + (size_t) row * row_size;
+        const float * row_src = src + row * n_per_row;
+        for (int64_t j = 0; j < n_per_row; ++j) {
+            // Logical binary weight: bit 1 = +scale, bit 0 = -scale.  Zero
+            // maps to +1, matching the BitVLA v2 weight quantizer.
+            if (row_src[j] >= 0.0f) {
+                row_out[j >> 3] |= (uint8_t) (1u << (j & 7));
+            }
+        }
+    }
+
+    float * scale_ptr = (float *) (out + (size_t) nrow * row_size);
+    scale_ptr[0] = scale;
+    for (int i = 1; i < 8; ++i) {
+        scale_ptr[i] = scale;
+    }
+
+    return (size_t) nrow * row_size + 32;
+}
+
+void dequantize_row_i1_s(const uint8_t * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k, float scale) {
+    for (int64_t i = 0; i < k; ++i) {
+        const bool bit = ((x[i >> 3] >> (i & 7)) & 1) != 0;
+        y[i] = bit ? scale : -scale;
+    }
+}
+
 // ====================== "True" 2-bit (de)-quantization
 
 void dequantize_row_iq2_xxs(const block_iq2_xxs * GGML_RESTRICT x, float * GGML_RESTRICT y, int64_t k) {
@@ -5084,12 +5213,12 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         return false;
     }
 
-    if (nbytes % ggml_type_size(type) != 0) {
+    if (type != GGML_TYPE_I2_S && type != GGML_TYPE_I1_S && nbytes % ggml_type_size(type) != 0) {
         fprintf(stderr, "%s: invalid size %zu for type %s (type size = %zu)\n", __func__, nbytes, ggml_type_name(type), ggml_type_size(type));
         return false;
     }
 
-    const size_t nb = nbytes/ggml_type_size(type);
+    const size_t nb = (type == GGML_TYPE_I2_S || type == GGML_TYPE_I1_S) ? 0 : nbytes/ggml_type_size(type);
 
     switch (type) {
         case GGML_TYPE_BF16:
@@ -5262,6 +5391,17 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_tq2_0, data, nb);
             } break;
+        case GGML_TYPE_I2_S:
+        case GGML_TYPE_I1_S:
+            {
+                const size_t panel = type == GGML_TYPE_I2_S ? 32 : 64;
+                if (nbytes <= 32 || (nbytes - 32) % panel != 0) {
+                    return false;
+                }
+                float scale;
+                memcpy(&scale, (const uint8_t *) data + nbytes - 32, sizeof(scale));
+                return isfinite(scale) && scale >= 0.0f;
+            }
         case GGML_TYPE_IQ1_S:
             {
                 VALIDATE_ROW_DATA_D_F16_IMPL(block_iq1_s, data, nb);

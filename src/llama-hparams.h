@@ -34,6 +34,11 @@ struct llama_hparams_convnext {
 };
 
 struct llama_hparams {
+    bool bitvla = false;
+    bool bitvla_v2 = false;
+    bool bitvla_v_sequence = false;
+    bool bitvla_binary_fa = false;
+    bool bitvla_direct = false;
     bool vocab_only;
     bool no_alloc;
     bool rope_finetuned;

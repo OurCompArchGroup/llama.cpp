@@ -1488,8 +1488,11 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const int64_t n_vocab = vocab.n_tokens();
     const int64_t n_embd  = hparams.n_embd_inp();
 
-    // when computing embeddings, all tokens are output
-    const bool output_all   = cparams.embeddings;
+    // Preserve the implicit all-token behavior when no output mask is supplied.
+    // An explicit mask allows callers such as BitVLA to request only selected
+    // hidden states and avoid evaluating the language head for every token.
+    const bool output_all   = cparams.embeddings &&
+        (model.arch != LLM_ARCH_BITNET_25 || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE || batch_inp.logits == nullptr);
     const bool has_samplers = !sampling.samplers.empty();
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;
@@ -2151,6 +2154,22 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_format_name(cur, "%s-%d", name, il);
         } else {
             ggml_set_name(cur, name);
+        }
+
+        // The FP32 KV cache can reside on CPU even when the packed projections
+        // run on XSAI. Keep explicitly selected BitVLA attention on that backend.
+        if (cparams.offload_kqv && cur->op == GGML_OP_FLASH_ATTN_EXT &&
+            ggml_flash_attn_ext_get_mode(cur) != GGML_FLASH_ATTN_DEFAULT) {
+            for (const auto & backend : backends) {
+                if (strcmp(ggml_backend_name(backend.get()), "XSAI") == 0) {
+                    if (ggml_backend_supports_op(backend.get(), cur)) {
+                        ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                    } else if (il == 0) {
+                        LLAMA_LOG_WARN("BitVLA FA fallback: unsupported XSAI attention layout or mode\n");
+                    }
+                    break;
+                }
+            }
         }
 
         // norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends

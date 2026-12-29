@@ -50,6 +50,56 @@ An XSAI assignment does not guarantee an AME instruction: xsai-blas selects
 the kernel for the target, dimensions and data types. Check the graph split
 count in verbose model logs when evaluating transfer costs.
 
+## BitVLA action inference
+
+Build against xsai-blas with the packed GEMM and binary attention APIs
+(OurCompArchGroup/xsai-blas#15). Enable `XSAI_BLAS_ENABLE_BITMTE=ON`
+when cross-compiling that library for a BitMTE target. Use
+`GGML_XSAI=ON` and `LLAMA_BUILD_TOOLS=ON` here, then build
+`llama-bitvla-cli` and, with tests enabled, `test-xsai`.
+
+Convert the local BF16 OpenVLA checkpoint twice per recipe, once for
+the text model and once with `--mmproj`. Keep the two files together.
+
+```bash
+export PYTHONPATH="$PWD/gguf-py${PYTHONPATH:+:$PYTHONPATH}"
+export BITVLA_QUANT=v2
+python3 convert_hf_to_gguf.py "$MODEL" --outtype bf16 --outfile "$BITVLA_QUANT-text.gguf"
+python3 convert_hf_to_gguf.py "$MODEL" --outtype bf16 --mmproj --outfile "$BITVLA_QUANT-vision.gguf"
+```
+
+Use `v1` for I2_S ternary projections with A8 or `v2` for I1_S binary
+projections with A4/A8. New v2 files select the sequence axis for V.
+Earlier files without axis metadata load with `head_dim` unless overridden
+by `BITVLA_V_QUANT_AXIS=sequence`. Start a new cache after changing this.
+
+Set `MTMD_BACKEND_DEVICE=XSAI` to select the vision backend. With
+`--flash-attn on`, `BITVLA_FA_MODE=auto` selects BF16 for v1 and A8 × W1
+for v2. Use `BITVLA_FA_MODE=bf16` for a v2 arithmetic control. The optional
+`BITVLA_KV_PACK=direct` applies to v2 binary attention with sequence-axis V.
+On a host build these native attention modes fall back to CPU. Verify
+`XSAI_BIT` and `XSAI_FA` records with `GGML_XSAI_BIT_TRACE=1` on the target.
+Run `test-xsai` with `GGML_XSAI_REQUIRE_BITMTE=1` to require native support.
+
+### Small-M BF16 projections
+
+On RISC-V, set `BITVLA_SMALL_M_BF16=ame` to request single-threaded AME for
+Proprio FC2 (`M=1`), Action FC1 and the two Action residual projections
+(`M=8`). The backend matches the weight names and requires `N % 128 == 0`
+and `K % 32 == 0`. Proprio FC1 and Action FC2 keep their existing dispatch.
+Unset the variable to restore the default. Host builds ignore this setting.
+
+The mixed GEMM keeps FP32 input and output and uses the existing BF16
+weights. OpenLLC requires a full 128-column tile, so the backend requests
+`{128, 128, 32}` with the actual number of active rows. The workspace uses
+`65536 + 256 * K` bytes. An unsupported plan or insufficient pool memory
+selects Scalar before dispatch. Execution errors propagate to the caller.
+
+Use `GGML_XSAI_BIT_TRACE=1` to inspect `XSAI_BF16 path=ame`, `tile=128`
+and any fallback reason. For a focused regression, run `test-xsai` with
+`BITVLA_TEST_SMALL_M=1` and tracing enabled, once with the AME switch set
+and once with it unset. The test uses `N=128` and `K=64`.
+
 ## Scaled I8 weights
 
 Use `ggml-xsai.h` for explicit weights, not a type cast of Q8_0. In GGML

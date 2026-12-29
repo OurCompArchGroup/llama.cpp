@@ -42,14 +42,39 @@ static bool supports_attention(const ggml_tensor * op) {
     const auto * sinks = op->src[4];
     const float bias = ggml_get_op_params_f32(op, 1);
     const float softcap = ggml_get_op_params_f32(op, 2);
-    if (!attention_input(query, GGML_TYPE_F32) || !attention_input(key, GGML_TYPE_F16) ||
-        !attention_input(value, GGML_TYPE_F16) || !std::isfinite(ggml_get_op_params_f32(op, 0)) ||
+    const auto mode = ggml_flash_attn_ext_get_mode(op);
+    const bool native = mode != GGML_FLASH_ATTN_DEFAULT;
+    const auto kv_type = native ? GGML_TYPE_F32 : GGML_TYPE_F16;
+    if (!attention_input(query, GGML_TYPE_F32) || !attention_input(key, kv_type) ||
+        !attention_input(value, kv_type) || !std::isfinite(ggml_get_op_params_f32(op, 0)) ||
         !std::isfinite(bias) || bias < 0 || (bias > 0 && !mask) || !std::isfinite(softcap) || softcap < 0) {
         return false;
     }
     if (mask && (!compact(mask, GGML_TYPE_F16) || mask->ne[0] != key->ne[1] || mask->ne[1] < query->ne[1] ||
                  query->ne[2] % mask->ne[2] != 0 || query->ne[3] % mask->ne[3] != 0)) {
         return false;
+    }
+    if (native) {
+        const bool raw = mode == GGML_FLASH_ATTN_BINARY_RAW;
+        const auto * occupied = op->src[5];
+        if (raw && (key->nb[1] % sizeof(float) || value->nb[1] % sizeof(float) ||
+                    key->nb[1] / sizeof(float) < size_t(key->ne[0]) ||
+                    value->nb[1] / sizeof(float) < size_t(value->ne[0]) ||
+                    (occupied && (!mask || !compact(occupied, GGML_TYPE_F32) ||
+                                  ggml_nelements(occupied) != key->ne[1])))) {
+            return false;
+        }
+        if ((!raw && mode != GGML_FLASH_ATTN_BF16 && mode != GGML_FLASH_ATTN_BINARY_KV) ||
+            query->ne[3] != 1 || query->ne[0] != value->ne[0] || query->ne[0] > 128 ||
+            query->ne[1] > INT32_MAX || key->ne[1] > INT32_MAX ||
+            ggml_get_op_params_f32(op, 0) <= 0 || bias != 0 || softcap != 0 || sinks ||
+            (mask && (mask->ne[2] != 1 || mask->ne[3] != 1)) ||
+            ((raw || mode == GGML_FLASH_ATTN_BINARY_KV) && !xsai::BitGemm::supports(xsai::Backend::ame))) {
+            return false;
+        }
+#ifndef __riscv
+        return false;
+#endif
     }
     if (sinks && (!compact(sinks, GGML_TYPE_F32) || ggml_nelements(sinks) != query->ne[2])) {
         return false;
@@ -225,6 +250,9 @@ static bool attention_bf16(ggml_tensor * op) {
 #endif
 
 static bool attention(ggml_tensor * op) {
+    if (ggml_flash_attn_ext_get_mode(op) != GGML_FLASH_ATTN_DEFAULT) {
+        return native_attention(op);
+    }
 #if defined(AM_XSAI) && defined(__riscv_vector)
     if (op->src[0]->type == GGML_TYPE_BF16) {
         return attention_bf16(op);
