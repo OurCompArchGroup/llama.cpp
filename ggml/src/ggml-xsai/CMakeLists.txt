@@ -2,6 +2,7 @@ find_package(xsai-blas CONFIG REQUIRED)
 
 ggml_add_backend_library(ggml-xsai
     ggml-xsai.cpp
+    down_overlap.cpp
     matmul.cpp
     ops.cpp)
 target_compile_features(ggml-xsai PRIVATE cxx_std_20)
