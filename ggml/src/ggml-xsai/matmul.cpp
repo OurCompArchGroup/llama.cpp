@@ -544,7 +544,7 @@ void quantize_prefill_rows(const float *input, int8_t *codes, float *scales) noe
     kernel::rvv::quantize_f32_i8(input, codes, scales, int64_t(256 * 1024), 1024);
 #else
     for (int64_t row = 0; row < 256; ++row) {
-        quantize({input + row * 1024, {1, 1024}},
+        quantize({const_cast<float *>(input + row * 1024), {1, 1024}},
                  {codes + row * 1024, {1, 1024}},
                  {scales + row, {1}}, Format::q8_tensor);
     }
