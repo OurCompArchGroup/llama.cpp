@@ -207,6 +207,11 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
+static void ggml_cpu_dot_f32(int n, float * s, size_t bs, const void * x, size_t bx,
+                              const void * y, size_t by, int nrc) {
+    ggml_vec_dot_f32(n, s, bs, x, bx, y, by, nrc);
+}
+
 static void ggml_cpu_from_float_fp16(const float * x, void * y, int64_t n) {
     ggml_cpu_fp32_to_fp16(x, y, n);
 }
@@ -222,7 +227,7 @@ static void ggml_cpu_from_float_bf16(const float * x, void * y, int64_t n) {
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
         .from_float               = ggml_cpu_from_float_fp32,
-        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f32,
+        .vec_dot                  = ggml_cpu_dot_f32,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },

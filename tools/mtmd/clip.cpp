@@ -1,3 +1,4 @@
+#include "bitvla-linear.h"
 #include "../../src/bitvla-kv.h"
 #include "clip.h"
 #include "../../src/bitvla-quant.h"
@@ -365,18 +366,13 @@ ggml_tensor * clip_graph::build_vit(
 
         // self-attention
         {
-            ggml_tensor * attn_inp = quantize_activations && !hparams.bitvla_v2
-                ? build_absmax_quant(cur, "attn_inp_quant", il)
-                : cur;
+            const int bits = quantize_activations ? (hparams.bitvla_v2 ? 4 : 8) : 0;
             ggml_tensor * Qcur = nullptr;
             ggml_tensor * Kcur = nullptr;
             ggml_tensor * Vcur = nullptr;
             if (layer.qkv_w != nullptr) {
                 // fused qkv
-                cur = ggml_mul_mat(ctx0, layer.qkv_w, attn_inp);
-                if (quantize_activations && hparams.bitvla_v2) {
-                    ggml_mul_mat_set_act_bits(cur, 4);
-                }
+                cur = bitvla_linear(ctx0, layer.qkv_w, cur, bits);
                 if (layer.qkv_b != nullptr) {
                     cur = ggml_add(ctx0, cur, layer.qkv_b);
                 }
@@ -408,26 +404,17 @@ ggml_tensor * clip_graph::build_vit(
 
             } else {
                 // separate q, k, v
-                Qcur = ggml_mul_mat(ctx0, layer.q_w, attn_inp);
-                if (quantize_activations && hparams.bitvla_v2) {
-                    ggml_mul_mat_set_act_bits(Qcur, 4);
-                }
+                Qcur = bitvla_linear(ctx0, layer.q_w, cur, bits);
                 if (layer.q_b) {
                     Qcur = ggml_add(ctx0, Qcur, layer.q_b);
                 }
 
-                Kcur = ggml_mul_mat(ctx0, layer.k_w, attn_inp);
-                if (quantize_activations && hparams.bitvla_v2) {
-                    ggml_mul_mat_set_act_bits(Kcur, 4);
-                }
+                Kcur = bitvla_linear(ctx0, layer.k_w, cur, bits);
                 if (layer.k_b) {
                     Kcur = ggml_add(ctx0, Kcur, layer.k_b);
                 }
 
-                Vcur = ggml_mul_mat(ctx0, layer.v_w, attn_inp);
-                if (quantize_activations && hparams.bitvla_v2) {
-                    ggml_mul_mat_set_act_bits(Vcur, 4);
-                }
+                Vcur = bitvla_linear(ctx0, layer.v_w, cur, bits);
                 if (layer.v_b) {
                     Vcur = ggml_add(ctx0, Vcur, layer.v_b);
                 }
@@ -517,33 +504,6 @@ ggml_tensor * clip_graph::build_vit(
     return inpL;
 }
 
-ggml_tensor * clip_graph::build_absmax_quant(
-        ggml_tensor * cur,
-        const char * name,
-        int il) const {
-    // 与 PyTorch `ActQuant.forward` 逐运算对齐：
-    //   s = 127 / clamp(amax(|x|, dim=-1), 1e-5)
-    //   y = clamp(round(x * s), -128, 127) / s
-    // 旧写法 `x / amax * 127 ... * (1/127) * amax` 与上式只差 ulp 级舍入；
-    // 对 A8 量化边界来说这会放大成整码翻转，故按 PyTorch 的顺序计算。
-    ggml_tensor * absmax = ggml_pool_1d(
-        ctx0, ggml_abs(ctx0, cur), GGML_OP_POOL_MAX, cur->ne[0], cur->ne[0], 0);
-    absmax = ggml_clamp(ctx0, absmax, 1e-5f, FLT_MAX);
-
-    // 127 / absmax，单次舍入。ctx0 是 no_alloc，不能用 ggml_new_f32 造常数，
-    // 故用 absmax/absmax == 1.0（精确）再乘 127（精确）得到 127 的常数张量。
-    ggml_tensor * scale = ggml_div(ctx0, absmax, absmax);
-    scale = ggml_scale(ctx0, scale, 127.0f);
-    scale = ggml_div(ctx0, scale, absmax);
-
-    ggml_tensor * quant = ggml_mul(ctx0, cur, scale);
-    quant = ggml_round(ctx0, quant);
-    quant = ggml_clamp(ctx0, quant, -128.0f, 127.0f);
-    quant = ggml_div(ctx0, quant, scale);
-    cb(quant, name, il);
-    return quant;
-}
-
 static void bitvla_unfold(ggml_tensor * dst, int ith, int nth, void *) {
     bitvla_patch::unfold(static_cast<const float *>(dst->src[0]->data),
                         static_cast<float *>(dst->data), ith, nth);
@@ -623,13 +583,8 @@ ggml_tensor * clip_graph::build_ffn(
         int il,
         bool quantize_activations) const {
 
-    ggml_tensor * ffn_inp = quantize_activations && !hparams.bitvla_v2
-        ? build_absmax_quant(cur, "ffn_inp_quant", il)
-        : cur;
-    ggml_tensor * tmp = up ? ggml_mul_mat(ctx0, up, ffn_inp) : ffn_inp;
-    if (up && quantize_activations && hparams.bitvla_v2) {
-        ggml_mul_mat_set_act_bits(tmp, 4);
-    }
+    const int bits = quantize_activations ? (hparams.bitvla_v2 ? 4 : 8) : 0;
+    ggml_tensor * tmp = up ? bitvla_linear(ctx0, up, cur, bits) : cur;
     cb(tmp, "vit_ffn_up", il);
 
     if (up_b) {
@@ -638,10 +593,7 @@ ggml_tensor * clip_graph::build_ffn(
     }
 
     if (gate) {
-        cur = ggml_mul_mat(ctx0, gate, ffn_inp);
-        if (quantize_activations && hparams.bitvla_v2) {
-            ggml_mul_mat_set_act_bits(cur, 4);
-        }
+        cur = bitvla_linear(ctx0, gate, cur, bits);
         cb(cur, "vit_ffn_gate", il);
 
         if (gate_b) {
@@ -689,10 +641,7 @@ ggml_tensor * clip_graph::build_ffn(
     }
 
     if (down) {
-        if (quantize_activations) {
-            cur = build_absmax_quant(cur, "ffn_out_quant", il);
-        }
-        cur = ggml_mul_mat(ctx0, down, cur);
+        cur = bitvla_linear(ctx0, down, cur, quantize_activations ? 8 : 0);
     }
 
     if (down_b) {
@@ -793,10 +742,7 @@ ggml_tensor * clip_graph::build_attn(
     cb(cur, "kqv_out", il);
 
     if (wo) {
-        if (quantize_activations) {
-            cur = build_absmax_quant(cur, "attn_out_quant", il);
-        }
-        cur = ggml_mul_mat(ctx0, wo, cur);
+        cur = bitvla_linear(ctx0, wo, cur, quantize_activations ? 8 : 0);
     }
 
     if (wo_b) {

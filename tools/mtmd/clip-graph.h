@@ -63,10 +63,6 @@ struct clip_graph {
                 std::function<ggml_tensor *(ggml_tensor *, const clip_layer &)> add_pos,
                 bool quantize_activations = false);
 
-    // BitVLA's SigLIP BitLinear applies symmetric per-token int8 fake
-    // quantization immediately before each matrix multiplication.
-    ggml_tensor * build_absmax_quant(ggml_tensor * cur, const char * name, int il) const;
-
     // build the input after conv2d (inp_raw --> patches)
     // returns tensor with shape [n_embd, n_patches]
     ggml_tensor * build_inp();

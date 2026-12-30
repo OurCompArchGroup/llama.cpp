@@ -6373,8 +6373,8 @@ static void ggml_compute_forward_im2col_bf16(
     const int64_t OH = is_2D ? ne2 : 1;
     const int64_t OW = ne1;
 
-    int ofs0 = is_2D ? nb13 : nb12;
-    int ofs1 = is_2D ? nb12 : nb11;
+    const size_t ofs0 = is_2D ? nb13 : nb12;
+    const size_t ofs1 = is_2D ? nb12 : nb11;
 
     GGML_ASSERT(nb00 == sizeof(ggml_bf16_t));
     GGML_ASSERT(nb10 == sizeof(float));
@@ -6389,7 +6389,7 @@ static void ggml_compute_forward_im2col_bf16(
                 for (int64_t iow = 0; iow < OW; iow++) {
                     for (int64_t iic = ith; iic < IC; iic += nth) {
                         ggml_bf16_t * dst_data = wdata + (in*OH*OW + ioh*OW + iow)*(IC*KH*KW);
-                        const float * const src_data = (float *)((char *) src1->data + in*ofs0 + iic*ofs1);
+                        const char * src_data = (const char *) src1->data + in*ofs0 + iic*ofs1;
 
                         for (int64_t ikh = 0; ikh < KH; ikh++) {
                             for (int64_t ikw = 0; ikw < KW; ikw++) {
@@ -6399,7 +6399,8 @@ static void ggml_compute_forward_im2col_bf16(
                                 if (iih < 0 || iih >= IH || iiw < 0 || iiw >= IW) {
                                     dst_data[iic*(KH*KW) + ikh*KW + ikw] = zero;
                                 } else {
-                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_FP32_TO_BF16(src_data[iih*IW + iiw]);
+                                    dst_data[iic*(KH*KW) + ikh*KW + ikw] = GGML_FP32_TO_BF16(
+                                            *(const float *) (src_data + iih*nb11 + iiw*nb10));
                                 }
                             }
                         }

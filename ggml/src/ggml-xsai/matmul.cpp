@@ -797,7 +797,8 @@ bool matmul(ggml_tensor * op, const ggml_tensor * activation, BitActivation * bi
         bool small_m_ame = false;
 #if defined(__riscv)
         const char * patch_accum = std::getenv("BITVLA_PATCH_ACCUM");
-        if (patch_accum && std::strcmp(patch_accum, "split") == 0 && rows == 256 && columns == 1152 &&
+        // Only the explicit unsplit control opts out of bounded K accumulation.
+        if ((!patch_accum || std::strcmp(patch_accum, "unsplit") != 0) && rows == 256 && columns == 1152 &&
             depth == 608 && std::strcmp(weight->name, "v.patch_embd.weight.k608") == 0) {
             auto partial = xsai::memory::Pool{}.allocate<float>(rows * columns);
             auto sum = xsai::memory::Pool{}.allocate<double>(rows * columns);

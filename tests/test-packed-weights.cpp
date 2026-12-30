@@ -1,3 +1,4 @@
+#include "../tools/mtmd/bitvla-linear.h"
 #include "ggml.h"
 #include "ggml-backend.h"
 #include "ggml-cpu.h"
@@ -69,7 +70,42 @@ static void test_contract(ggml_backend_t cpu, ggml_type type) {
     ggml_free(ctx);
 }
 
+static void test_projection() {
+    auto * ctx = ggml_init({ 4 << 20, nullptr, false });
+    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 3);
+    const float values[] = { .5f, 2.5f, -.5f, 127, -.5f, -2.5f, .5f, -127, 0, 0, 0, 0 };
+    const float weights[] = { 1, 1, 0, 0 };
+    memcpy(x->data, values, sizeof(values));
+    for (auto type : { GGML_TYPE_I2_S, GGML_TYPE_F32 }) {
+        auto * w = ggml_new_tensor_2d(ctx, type, 4, 1);
+        GGML_ASSERT(ggml_quantize_chunk(type, weights, w->data, 0, 1, 4, nullptr) == ggml_nbytes(w));
+        auto * y = bitvla_linear(ctx, w, x, 8);
+        GGML_ASSERT((y->src[1] == x) == (type == GGML_TYPE_I2_S));
+        GGML_ASSERT(compute(ctx, y) == GGML_STATUS_SUCCESS);
+        auto * out = (float *) y->data;
+        GGML_ASSERT(out[0] == 2 && out[1] == -2 && out[2] == 0);
+    }
+    ggml_free(ctx);
+}
+
+static void test_im2col() {
+    auto * ctx = ggml_init({ 4 << 20, nullptr, false });
+    auto * a = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 3, 2);
+    float values[] = { 1, 2, 99, 3, 4, 99 };
+    memcpy(a->data, values, sizeof(values));
+    auto * view = ggml_view_2d(ctx, a, 2, 2, 3*sizeof(float), 0);
+    auto * w = ggml_new_tensor_4d(ctx, GGML_TYPE_BF16, 1, 1, 1, 1);
+    auto * col = ggml_im2col(ctx, w, view, 1, 1, 0, 0, 1, 1, true, GGML_TYPE_BF16);
+    GGML_ASSERT(compute(ctx, col) == GGML_STATUS_SUCCESS);
+    for (int i = 0; i < 4; ++i) {
+        GGML_ASSERT(ggml_bf16_to_fp32(((ggml_bf16_t *) col->data)[i]) == i + 1);
+    }
+    ggml_free(ctx);
+}
+
 int main() {
+    test_projection();
+    test_im2col();
     auto cpu = ggml_backend_cpu_init();
     for (auto t : { GGML_TYPE_I1_S, GGML_TYPE_I2_S }) {
         for (int k : { 1, 127, 128, 129, 511, 512, 513 }) {
