@@ -857,15 +857,16 @@ int main() {
         } else if (std::strcmp(shape,"vlm-tail")==0) {
             GGML_ASSERT(std::getenv("BITVLA_LM_HEAD_FIXTURE"));
             test_lm_head(device.get(),cpu.get(),3,5384);
-        } else if (std::strcmp(shape,"pool-pressure")==0) {
-            // Reserve all but 14 MiB to force the 4096 -> 2048 retry.
+        } else if (std::strcmp(shape,"pool-pressure")==0 || std::strcmp(shape,"pool-exhausted")==0) {
+            // 14 MiB forces a retry. 1 MiB cannot fit even the smallest block.
+            const bool exhausted = std::strcmp(shape,"pool-exhausted")==0;
             const char * mode=std::getenv("XSAI_ALLOC_MODE");
             GGML_ASSERT(mode && (std::strcmp(mode,"clab")==0 || std::strcmp(mode,"anon")==0));
             const size_t mib=size_t{1}<<20;
             const size_t capacity=std::strcmp(mode,"clab")==0 ? 1024*mib : 2048*mib;
-            ggml_backend_buffer_ptr held(ggml_backend_alloc_buffer(device.get(),capacity-14*mib));
+            ggml_backend_buffer_ptr held(ggml_backend_alloc_buffer(device.get(),capacity-(exhausted ? 1 : 14)*mib));
             GGML_ASSERT(held);
-            test_lm_head(device.get(),cpu.get(),3,4104);
+            test_lm_head(device.get(),cpu.get(),3,exhausted ? 136 : 4104);
         } else if (std::strcmp(shape,"llm17")==0) {
             GGML_ASSERT(std::getenv("BITVLA_LM_HEAD_FIXTURE"));
             test_lm_head(device.get(),cpu.get(),227,128256);

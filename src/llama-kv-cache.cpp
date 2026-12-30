@@ -399,6 +399,10 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 }
 
 void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, llama_pos shift) {
+    if (!get_can_shift() && shift != 0) {
+        LLAMA_LOG_ERROR("%s: BitVLA v2 does not support KV position changes\n", __func__);
+        return;
+    }
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_add() is only supported for n_pos_per_embd() == 1");
 
@@ -444,6 +448,10 @@ void llama_kv_cache::seq_add(llama_seq_id seq_id, llama_pos p0, llama_pos p1, ll
 }
 
 void llama_kv_cache::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p1, int d) {
+    if (!get_can_shift() && d != 1) {
+        LLAMA_LOG_ERROR("%s: BitVLA v2 does not support KV position changes\n", __func__);
+        return;
+    }
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
     GGML_ASSERT(hparams.n_pos_per_embd() == 1 && "seq_div() is only supported for n_pos_per_embd() == 1");
 
@@ -974,7 +982,9 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
 }
 
 bool llama_kv_cache::get_can_shift() const {
-    return true;
+    // Rotating previously sign-quantized K cannot recover the pre-quantized
+    // key. Do not promise shift support based on an optional direct route.
+    return !hparams.bitvla_v2;
 }
 
 uint32_t llama_kv_cache::get_size() const {

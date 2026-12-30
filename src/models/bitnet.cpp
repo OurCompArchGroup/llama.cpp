@@ -17,6 +17,7 @@ llm_build_bitnet::llm_build_bitnet(const llama_model & model, const llm_graph_pa
         GGML_ASSERT(n_embd_head == hparams.n_rot);
     }
 
+    const int projection_bits = is_bitnet_25 && hparams.bitvla_v2 ? 4 : 0;
     ggml_tensor * cur;
     ggml_tensor * inpL;
 
@@ -49,10 +50,7 @@ llm_build_bitnet::llm_build_bitnet(const llama_model & model, const llm_graph_pa
             ggml_tensor * rope_factors = is_bitnet_25 ? model.get_rope_factors(cparams, il) : nullptr;
 
             // compute Q and K and RoPE them
-            ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur);
-            if (is_bitnet_25 && hparams.bitvla_v2) {
-                ggml_mul_mat_set_act_bits(Qcur, 4);
-            }
+            ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur, projection_bits);
             if (!is_bitnet_25 && model.layers[il].wq_scale) {
                 Qcur = ggml_mul(ctx0, Qcur, model.layers[il].wq_scale);
             }
@@ -63,10 +61,7 @@ llm_build_bitnet::llm_build_bitnet(const llama_model & model, const llm_graph_pa
             }
 
             // B1.K
-            ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur);
-            if (is_bitnet_25 && hparams.bitvla_v2) {
-                ggml_mul_mat_set_act_bits(Kcur, 4);
-            }
+            ggml_tensor * Kcur = build_lora_mm(model.layers[il].wk, cur, projection_bits);
             if (!is_bitnet_25 && model.layers[il].wk_scale) {
                 Kcur = ggml_mul(ctx0, Kcur, model.layers[il].wk_scale);
             }
@@ -77,10 +72,7 @@ llm_build_bitnet::llm_build_bitnet(const llama_model & model, const llm_graph_pa
             }
 
             // B1.V
-            ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur);
-            if (is_bitnet_25 && hparams.bitvla_v2) {
-                ggml_mul_mat_set_act_bits(Vcur, 4);
-            }
+            ggml_tensor * Vcur = build_lora_mm(model.layers[il].wv, cur, projection_bits);
             if (!is_bitnet_25 && model.layers[il].wv_scale) {
                 Vcur = ggml_mul(ctx0, Vcur, model.layers[il].wv_scale);
             }
@@ -165,16 +157,14 @@ llm_build_bitnet::llm_build_bitnet(const llama_model & model, const llm_graph_pa
         if (is_bitnet_25 && hparams.bitvla_v2) {
             // v2：ffn up/gate 走 A4 absmean 激活。build_ffn 没有逐 mul_mat 的激活策略
             // 挂点，故在此复刻 SwiGLU / relu^2 流程，只在 up/gate 的 mul_mat 上打标。
-            ggml_tensor * up = build_lora_mm(model.layers[il].ffn_up, cur);
-            ggml_mul_mat_set_act_bits(up, 4);
+            ggml_tensor * up = build_lora_mm(model.layers[il].ffn_up, cur, projection_bits);
             cb(up, "ffn_up", il);
             if (model.layers[il].ffn_up_scale) {
                 up = ggml_mul(ctx0, up, model.layers[il].ffn_up_scale);
                 cb(up, "ffn_up_s", il);
             }
 
-            ggml_tensor * gate = build_lora_mm(model.layers[il].ffn_gate, cur);
-            ggml_mul_mat_set_act_bits(gate, 4);
+            ggml_tensor * gate = build_lora_mm(model.layers[il].ffn_gate, cur, projection_bits);
             cb(gate, "ffn_gate", il);
             if (model.layers[il].ffn_gate_scale) {
                 gate = ggml_mul(ctx0, gate, model.layers[il].ffn_gate_scale);
@@ -235,20 +225,21 @@ llm_build_bitnet::llm_build_bitnet(const llama_model & model, const llm_graph_pa
     // lm_head
     const auto * mode = std::getenv("BITVLA_LM_HEAD");
     ggml_custom_op_t lm_head = nullptr;
-    const auto * weight = model.tok_embd;
-    if (is_bitnet_25 && mode && std::strcmp(mode, "ame") == 0 && model.n_gpu_layers() &&
+    auto * weight = model.output ? model.output : model.tok_embd;
+    if (hparams.bitvla && mode && std::strcmp(mode, "ame") == 0 && model.n_gpu_layers() &&
             loras->empty() && weight->type == GGML_TYPE_BF16 && weight->ne[0] == 2560 &&
             weight->buffer && ggml_backend_buffer_is_host(weight->buffer) && cur->ne[1] <= 8192) {
-        if (auto reg = ggml_backend_reg_by_name("XSAI")) {
+        if (auto backend = bitvla_xsai_backend(sched)) {
+            auto reg = ggml_backend_dev_backend_reg(ggml_backend_get_device(backend));
             lm_head = reinterpret_cast<ggml_custom_op_t>(
                 ggml_backend_reg_get_proc_address(reg, "ggml_backend_xsai_lm_head_ame"));
         }
     }
     if (lm_head) {
-        ggml_tensor * inputs[] = {model.tok_embd, cur};
+        ggml_tensor * inputs[] = {weight, cur};
         cur = ggml_custom_4d(ctx0, GGML_TYPE_F32, weight->ne[1], cur->ne[1], 1, 1, inputs, 2, lm_head, 1, nullptr);
     } else {
-        cur = build_lora_mm(model.tok_embd, cur);
+        cur = build_lora_mm(weight, cur);
     }
 
     cb(cur, "result_output", -1);

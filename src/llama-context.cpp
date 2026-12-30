@@ -1,5 +1,6 @@
 #include "llama-context.h"
 
+#include "bitvla-kv.h"
 #include "llama-arch.h"
 #include "llama-impl.h"
 #include "llama-batch.h"
@@ -1488,6 +1489,25 @@ int llama_context::decode(const llama_batch & batch_inp) {
     const int64_t n_vocab = vocab.n_tokens();
     const int64_t n_embd  = hparams.n_embd_inp();
 
+    if (hparams.bitvla_v_sequence) {
+        // A per-stream V scale cannot represent shared tokens or different
+        // histories in a unified batch. Reject before reserving cache slots.
+        llama_seq_id first = 0;
+        for (int32_t i = 0; i < batch_inp.n_tokens; ++i) {
+            if ((batch_inp.n_seq_id && batch_inp.n_seq_id[i] != 1) ||
+                    (batch_inp.seq_id && !batch_inp.seq_id[i])) {
+                LLAMA_LOG_ERROR("%s: sequence V requires one sequence per token\n", __func__);
+                return -1;
+            }
+            const llama_seq_id id = batch_inp.seq_id ? batch_inp.seq_id[i][0] : 0;
+            if (i && cparams.kv_unified && first != id) {
+                LLAMA_LOG_ERROR("%s: use separate batches or streams for sequence V\n", __func__);
+                return -1;
+            }
+            first = id;
+        }
+    }
+
     // Preserve the implicit all-token behavior when no output mask is supplied.
     // An explicit mask allows callers such as BitVLA to request only selected
     // hidden states and avoid evaluating the language head for every token.
@@ -2511,6 +2531,23 @@ size_t llama_context::state_seq_save_file(llama_seq_id seq_id, const char * file
     return res;
 }
 
+// A type and shape match alone cannot distinguish raw from sign-quantized K.
+// Use a high tag (never a legacy stream count) for per-sequence state too.
+static uint32_t bitvla_state_tag(const llama_hparams & hp, const llama_cparams & cp, ggml_backend_sched_t sched) {
+    if (!hp.bitvla) {
+        return 0;
+    }
+    const bool direct = hp.bitvla_direct && cp.offload_kqv && cp.flash_attn && bitvla_xsai_backend(sched);
+    return 0x42560100u | unsigned(hp.bitvla_v2) | (unsigned(hp.bitvla_v_sequence) << 1) |
+           (unsigned(direct) << 2) | (unsigned(cp.flash_attn) << 3) | (unsigned(hp.bitvla_binary_fa) << 4);
+}
+
+static std::string state_arch(const llama_model & model, const llama_cparams & cp, ggml_backend_sched_t sched) {
+    const auto tag = bitvla_state_tag(model.hparams, cp, sched);
+    const std::string arch = llm_arch_name(model.arch);
+    return tag ? arch + "-" + std::to_string(tag) : arch;
+}
+
 size_t llama_context::state_write_data(llama_io_write_i & io) {
     LLAMA_LOG_DEBUG("%s: writing state\n", __func__);
 
@@ -2518,7 +2555,7 @@ size_t llama_context::state_write_data(llama_io_write_i & io) {
     {
         LLAMA_LOG_DEBUG("%s: - writing model info\n", __func__);
 
-        const std::string arch_str = llm_arch_name(model.arch);
+        const std::string arch_str = state_arch(model, cparams, sched.get());
         io.write_string(arch_str);
         // TODO: add more model-specific info which should prevent loading the session file if not identical
     }
@@ -2596,7 +2633,7 @@ size_t llama_context::state_read_data(llama_io_read_i & io) {
     {
         LLAMA_LOG_DEBUG("%s: - reading model info\n", __func__);
 
-        const std::string cur_arch_str = llm_arch_name(model.arch);
+        const std::string cur_arch_str = state_arch(model, cparams, sched.get());
 
         std::string arch_str;
         io.read_string(arch_str);
@@ -2683,6 +2720,10 @@ size_t llama_context::state_seq_write_data(llama_io_write_i & io, llama_seq_id s
     GGML_UNUSED(seq_id);
 
     if (memory) {
+        const auto tag = bitvla_state_tag(model.hparams, cparams, sched.get());
+        if (tag) {
+            io.write(&tag, sizeof(tag));
+        }
         memory->state_write(io, seq_id, flags);
     }
 
@@ -2693,6 +2734,14 @@ size_t llama_context::state_seq_read_data(llama_io_read_i & io, llama_seq_id seq
     GGML_UNUSED(seq_id);
 
     if (memory) {
+        const auto tag = bitvla_state_tag(model.hparams, cparams, sched.get());
+        if (tag) {
+            uint32_t stored;
+            io.read_to(&stored, sizeof(stored));
+            if (stored != tag) {
+                throw std::runtime_error("incompatible BitVLA KV state");
+            }
+        }
         memory->state_read(io, seq_id, flags);
     }
 

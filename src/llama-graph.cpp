@@ -830,8 +830,13 @@ ggml_tensor * llm_graph_context::build_cvec(
 
 ggml_tensor * llm_graph_context::build_lora_mm(
           ggml_tensor * w,
-          ggml_tensor * cur) const {
+          ggml_tensor * cur,
+                  int   act_bits) const {
     ggml_tensor * res = ggml_mul_mat(ctx0, w, cur);
+    if (act_bits) {
+        // Only the base projection is packed. The adapter uses the original input.
+        ggml_mul_mat_set_act_bits(res, act_bits);
+    }
     if (w->type == GGML_TYPE_I8 && weight_owner) {
         weight_owner->bind_q8(res);
     }
@@ -1845,7 +1850,8 @@ llm_graph_input_attn_kv * llm_graph_context::build_attn_inp_kv() const {
     const auto * mctx_cur = static_cast<const llama_kv_cache_context *>(mctx);
 
     auto inp = build_attn_inp_kv_impl(ctx0, ubatch, hparams, cparams, mctx_cur);
-    if (arch == LLM_ARCH_BITNET_25 && hparams.bitvla_direct && cparams.flash_attn && bitvla_xsai_backend(sched)) {
+    if (arch == LLM_ARCH_BITNET_25 && hparams.bitvla_direct &&
+            cparams.offload_kqv && cparams.flash_attn && bitvla_xsai_backend(sched)) {
         inp->raw_kv = mctx_cur->get_k(ctx0, 0)->type == GGML_TYPE_F32 &&
                       mctx_cur->get_v(ctx0, 0)->type == GGML_TYPE_F32;
     }

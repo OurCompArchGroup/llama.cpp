@@ -1,3 +1,4 @@
+#include "../src/bitvla-kv.h"
 #include "../tools/mtmd/bitvla-linear.h"
 #include "ggml.h"
 #include "ggml-backend.h"
@@ -103,7 +104,27 @@ static void test_im2col() {
     ggml_free(ctx);
 }
 
+static void test_cache_holes() {
+    auto * ctx = ggml_init({ 4 << 20, nullptr, false });
+    auto * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, 1, 3);
+    auto * mask = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, 3);
+    ggml_tensor * scale = nullptr;
+    auto * result = bitvla_sequence_v(ctx, x, false, scale, mask);
+    for (int i = 0; i < 3; ++i) {
+        for (int j = 0; j < 3; ++j) {
+            ((float *) x->data)[j] = j == i ? NAN : j == (i + 1)%3 ? 2.f : -4.f;
+            ((float *) mask->data)[j] = j == i ? 0.f : 1.f;
+        }
+        GGML_ASSERT(compute(ctx, result) == GGML_STATUS_SUCCESS);
+        GGML_ASSERT(*(float *) scale->data == 3.f);
+        GGML_ASSERT(((float *) result->data)[(i + 1)%3] == 3.f);
+        GGML_ASSERT(((float *) result->data)[(i + 2)%3] == -3.f);
+    }
+    ggml_free(ctx);
+}
+
 int main() {
+    test_cache_holes();
     test_projection();
     test_im2col();
     auto cpu = ggml_backend_cpu_init();

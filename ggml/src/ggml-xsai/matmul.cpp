@@ -653,11 +653,7 @@ static bool bit_product(ggml_tensor * op, BitActivation & a) {
 #if defined(__riscv)
 // Executed as a single CPU graph task. The original tied table and logits
 // stay in host buffers. Only the current vocabulary block visits CLAB.
-void lm_head_ame(ggml_tensor * op, int ith, int, void *) {
-    // GGML passes the thread count of the entire CPU graph to custom ops.
-    if (ith != 0) {
-        return;
-    }
+static bool try_lm_head_ame(ggml_tensor * op) {
     const bool trace = std::getenv("BITVLA_LM_HEAD_TRACE") || std::getenv("GGML_XSAI_BIT_TRACE");
     const auto stamp = [trace]() { return trace ? ggml_time_us() : int64_t(0); };
     const auto start = stamp();
@@ -690,7 +686,9 @@ void lm_head_ame(ggml_tensor * op, int ith, int, void *) {
     auto f32 = mixed ? pool.allocate<float>(m * k) : xsai::memory::Allocation<float>{};
     auto scratch = mixed ? pool.allocate<uint8_t>(tile * (tile * sizeof(float) + k * sizeof(ggml_bf16_t)))
                          : xsai::memory::Allocation<uint8_t>{};
-    GGML_ASSERT(mixed ? bool(f32) && bool(scratch) : bool(a));
+    if (!(mixed ? bool(f32) && bool(scratch) : bool(a))) {
+        return false;
+    }
     xsai::memory::Allocation<ggml_bf16_t> b;
     xsai::memory::Allocation<float> c;
     for (; block >= tile; block /= 2) {
@@ -706,7 +704,9 @@ void lm_head_ame(ggml_tensor * op, int ith, int, void *) {
         b.reset();
         c.reset();
     }
-    GGML_ASSERT(b && c && block >= tile);
+    if (!(b && c && block >= tile)) {
+        return false;
+    }
 
     const auto prepared = stamp();
     const auto * x = static_cast<const float *>(input->data);
@@ -739,10 +739,14 @@ void lm_head_ame(ggml_tensor * op, int ith, int, void *) {
                          : xsai::TensorView(a.data() + start * k, {mc, k}, xsai::DType::bf16());
         };
         xsai::Gemm gemm(lhs(0), rhs, product, options, {scratch.data(), scratch.size()});
-        GGML_ASSERT(gemm && gemm.backend() == xsai::Backend::ame);
+        if (!(gemm && gemm.backend() == xsai::Backend::ame)) {
+            return false;
+        }
         for (int64_t row = 0; row < m; row += mc) {
             part = stamp();
-            GGML_ASSERT(gemm.run(lhs(row), rhs, product) == xsai::Status::success);
+            if (!(gemm.run(lhs(row), rhs, product) == xsai::Status::success)) {
+                return false;
+            }
             gemm_us += stamp() - part;
             ++gemms;
             // The AME store wait is inside Gemm::run. Time only the
@@ -768,6 +772,32 @@ void lm_head_ame(ggml_tensor * op, int ith, int, void *) {
                       size_t(n * k) * sizeof(ggml_bf16_t), (long long)gemms, (long long)(stamp() - start),
                       (long long)activation_us, (long long)copy_in_us, (long long)gemm_us, (long long)copy_out_us, (long long)sync_us, (long long)block,
                       initial.live_bytes, pool.stats().live_bytes);
+    }
+    return true;
+}
+
+void lm_head_ame(ggml_tensor * op, int ith, int, void *) {
+    // This custom op has one task. Recompute the entire product on failure,
+    // including columns already written by earlier AME blocks.
+    if (ith != 0 || try_lm_head_ame(op)) {
+        return;
+    }
+    GGML_LOG_WARN("XSAI_LM_HEAD path=cpu fallback after AME allocation or execution failure\n");
+    const auto * weight = static_cast<const ggml_bf16_t *>(op->src[0]->data);
+    const auto * input = static_cast<const float *>(op->src[1]->data);
+    auto * output = static_cast<float *>(op->data);
+    const int64_t n = op->ne[0];
+    constexpr int64_t k = 2560;
+    ggml_bf16_t row[k];
+    for (int64_t i = 0; i < op->ne[1]; ++i) {
+        ggml_fp32_to_bf16_row(input + i*k, row, k);
+        for (int64_t j = 0; j < n; ++j) {
+            float sum = 0;
+            for (int64_t x = 0; x < k; ++x) {
+                sum += ggml_bf16_to_fp32(row[x]) * ggml_bf16_to_fp32(weight[j*k + x]);
+            }
+            output[i*n + j] = sum;
+        }
     }
 }
 #endif
