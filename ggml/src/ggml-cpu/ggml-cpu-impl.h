@@ -15,6 +15,8 @@
 extern "C" {
 #endif
 
+bool ggml_cpu_supports_packed_op(const struct ggml_tensor * op);
+
 struct ggml_compute_params {
     // ith = thread index, nth = number of threads
     int ith, nth;

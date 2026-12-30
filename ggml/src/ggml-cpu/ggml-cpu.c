@@ -207,15 +207,27 @@ typedef pthread_t ggml_thread_t;
 #include <TargetConditionals.h>
 #endif
 
+static void ggml_cpu_from_float_fp16(const float * x, void * y, int64_t n) {
+    ggml_cpu_fp32_to_fp16(x, y, n);
+}
+
+static void ggml_cpu_from_float_fp32(const float * x, void * y, int64_t n) {
+    ggml_cpu_fp32_to_fp32(x, y, n);
+}
+
+static void ggml_cpu_from_float_bf16(const float * x, void * y, int64_t n) {
+    ggml_cpu_fp32_to_bf16(x, y, n);
+}
+
 static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     [GGML_TYPE_F32] = {
-        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp32,
+        .from_float               = ggml_cpu_from_float_fp32,
         .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f32,
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
     [GGML_TYPE_F16] = {
-        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_fp16,
+        .from_float               = ggml_cpu_from_float_fp16,
         .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f16,
         .vec_dot_type             = GGML_TYPE_F16,
         .nrows                    = 1,
@@ -370,7 +382,7 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .from_float               = quantize_row_q8_K,
     },
     [GGML_TYPE_BF16] = {
-        .from_float               = (ggml_from_float_t) ggml_cpu_fp32_to_bf16,
+        .from_float               = ggml_cpu_from_float_bf16,
         .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_bf16,
         .vec_dot_type             = GGML_TYPE_BF16,
         .nrows                    = 1,
@@ -2789,6 +2801,59 @@ void ggml_threadpool_resume(struct ggml_threadpool * threadpool) {
 #endif
 }
 
+static bool ggml_cpu_has_global_scale(const struct ggml_tensor * t) {
+    return t && (t->type == GGML_TYPE_I1_S || t->type == GGML_TYPE_I2_S);
+}
+
+// Subviews cannot be copied to another backend with their owner's scale.
+// Require a complete tensor with unchanged row packing, even for CPU graphs.
+static bool ggml_cpu_complete_packed(const struct ggml_tensor * t) {
+    return ggml_is_contiguous(t) && (!t->view_src ||
+           (t->view_offs == 0 && t->type == t->view_src->type &&
+            t->ne[0] == t->view_src->ne[0] && ggml_nrows(t) == ggml_nrows(t->view_src)));
+}
+
+bool ggml_cpu_supports_packed_op(const struct ggml_tensor * op) {
+    const struct ggml_tensor * a = op->src[0];
+    const struct ggml_tensor * b = op->src[1];
+    bool packed = ggml_cpu_has_global_scale(op);
+    if (packed && !ggml_cpu_complete_packed(op)) {
+        return false;
+    }
+    for (int i = 0; i < GGML_MAX_SRC; ++i) {
+        if (ggml_cpu_has_global_scale(op->src[i])) {
+            if (!ggml_cpu_complete_packed(op->src[i])) {
+                return false;
+            }
+            packed = true;
+        }
+    }
+    if (!packed || op->op == GGML_OP_NONE) {
+        return true;
+    }
+    if (!ggml_cpu_has_global_scale(a)) {
+        return false;
+    }
+    switch (op->op) {
+        case GGML_OP_VIEW:
+        case GGML_OP_RESHAPE:
+            return op->type == a->type && op->ne[0] == a->ne[0] && ggml_nrows(op) == ggml_nrows(a);
+        case GGML_OP_CPY:
+        case GGML_OP_DUP:
+        case GGML_OP_CONT:
+            return (op->type == a->type || op->type == GGML_TYPE_F32) &&
+                   ggml_are_same_shape(op, a) && ggml_is_contiguous(op);
+        case GGML_OP_GET_ROWS:
+            return b && b->type == GGML_TYPE_I32 && op->type == GGML_TYPE_F32;
+        case GGML_OP_MUL_MAT:
+            return b && b->type == GGML_TYPE_F32 && b->nb[0] == sizeof(float) &&
+                   !op->src[2] && a->ne[0] <= INT32_MAX / 128 &&
+                   (op->op_params[1] == 0 || op->op_params[1] == 4 || op->op_params[1] == 8);
+        default:
+            return false;
+    }
+}
+
 struct ggml_cplan ggml_graph_plan(
           const struct ggml_cgraph * cgraph,
                                int   n_threads,
@@ -2816,6 +2881,10 @@ struct ggml_cplan ggml_graph_plan(
     // thread scheduling for the different operations + work buffer size estimation
     for (int i = 0; i < cgraph->n_nodes; i++) {
         struct ggml_tensor * node = cgraph->nodes[i];
+
+        if (!ggml_cpu_supports_packed_op(node)) {
+            continue; // graph_compute reports the unsupported node before execution
+        }
 
         const int n_tasks = ggml_get_n_tasks(node, n_threads);
 
@@ -3270,6 +3339,13 @@ struct ggml_threadpool * ggml_threadpool_new(struct ggml_threadpool_params * tpp
 
 enum ggml_status ggml_graph_compute(struct ggml_cgraph * cgraph, struct ggml_cplan * cplan) {
     ggml_cpu_init();
+
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (!ggml_cpu_supports_packed_op(cgraph->nodes[i])) {
+            GGML_LOG_ERROR("%s: unsupported packed tensor operation %s\n", __func__, ggml_op_name(cgraph->nodes[i]->op));
+            return GGML_STATUS_FAILED;
+        }
+    }
 
     GGML_ASSERT(cplan);
     GGML_ASSERT(cplan->n_threads > 0);

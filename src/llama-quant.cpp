@@ -452,11 +452,14 @@ static ggml_type llama_tensor_get_type(quantize_state_impl & qs, ggml_type new_t
 }
 
 static size_t llama_tensor_quantize_impl(enum ggml_type new_type, const float * f32_data, void * new_data, const int64_t chunk_size, int64_t nrows, int64_t n_per_row, const float * imatrix, std::vector<std::thread> & workers, const int nthread) {
-    // I2_S has a single tensor-global scale suffix, so row chunks are not
+    // I1_S and I2_S have a single tensor-global scale suffix, so row chunks are not
     // independently representable.  Keep the whole tensor in one call even
     // when the generic quantizer is configured with worker threads.
-    if (new_type == GGML_TYPE_I2_S) {
+    if (new_type == GGML_TYPE_I2_S || new_type == GGML_TYPE_I1_S) {
         size_t new_size = ggml_quantize_chunk(new_type, f32_data, new_data, 0, nrows, n_per_row, imatrix);
+        if (new_size == 0) {
+            throw std::runtime_error("I1_S/I2_S require fake-quantized weights. Use convert_hf_to_gguf.py for raw weights");
+        }
         if (!ggml_validate_row_data(new_type, new_data, new_size)) {
             throw std::runtime_error("quantized data validation failed");
         }
@@ -996,13 +999,21 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
             LLAMA_LOG_INFO("converting to %s .. ", ggml_type_name(new_type));
             fflush(stdout);
 
-            if (work.size() < (size_t)nelements * 4) {
-                work.resize(nelements * 4); // upper bound on size
+            const bool packed = new_type == GGML_TYPE_I1_S || new_type == GGML_TYPE_I2_S;
+            const size_t row_bytes = ggml_row_size(new_type, tensor->ne[0]);
+            const size_t rows = ggml_nrows(tensor);
+            const size_t suffix = packed ? 32 : 0;
+            if (row_bytes == 0 || rows > (SIZE_MAX - suffix) / row_bytes) {
+                throw std::runtime_error("invalid quantized tensor size");
+            }
+            const size_t capacity = rows * row_bytes + suffix;
+            if (work.size() < capacity) {
+                work.resize(capacity);
             }
             new_data = work.data();
 
             const int64_t n_per_row = tensor->ne[0];
-            const int64_t nrows = tensor->ne[1];
+            const int64_t nrows = packed ? ggml_nrows(tensor) : tensor->ne[1];
 
             static const int64_t min_chunk_size = 32 * 512;
             const int64_t chunk_size = (n_per_row >= min_chunk_size ? n_per_row : n_per_row * ((min_chunk_size + n_per_row - 1)/n_per_row));
@@ -1013,7 +1024,8 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
 
             // quantize each expert separately since they have different importance matrices
             new_size = 0;
-            for (int64_t i03 = 0; i03 < tensor->ne[2]; ++i03) {
+            // Packed formats share one scale across all planes.
+            for (int64_t i03 = 0; i03 < (packed ? 1 : tensor->ne[2]); ++i03) {
                 const float * f32_data_03 = f32_data + i03 * nelements_matrix;
                 void * new_data_03 = (char *)new_data + ggml_row_size(new_type, n_per_row) * i03 * nrows;
                 const float * imatrix_03 = imatrix ? imatrix + i03 * n_per_row : nullptr;

@@ -89,6 +89,8 @@ def _quantize_i2_s_array(data: np.ndarray) -> np.ndarray:
     k = rows.shape[-1]
     row_bytes = ((k + 127) // 128) * 32
     scale = np.float32(np.max(np.abs(rows)))
+    if not np.isfinite(scale) or np.any((rows != 0) & (np.abs(rows) != scale)):
+        raise QuantError("I1_S/I2_S require fake-quantized weights with one finite magnitude")
     # A physical tail is read by full-tile kernels, so use zero values rather
     # than leaving the unused 2-bit lanes as the encoding for -1.
     padded = np.zeros((rows.shape[0], row_bytes * 4), dtype=np.float32)
@@ -99,8 +101,8 @@ def _quantize_i2_s_array(data: np.ndarray) -> np.ndarray:
     # BitLinear tensors are ternary already; using signs here preserves that
     # trained representation while recording its tensor-global magnitude.
     codes = np.where(
-        blocks >= np.float32(1e-6), np.uint8(2),
-        np.where(blocks <= np.float32(-1e-6), np.uint8(0), np.uint8(1)),
+        blocks > 0, np.uint8(2),
+        np.where(blocks < 0, np.uint8(0), np.uint8(1)),
     ).reshape((-1, 4, 32))
 
     packed = (
@@ -152,6 +154,8 @@ def _quantize_i1_s_array(data: np.ndarray) -> np.ndarray:
     k = rows.shape[-1]
     row_bytes = ((k + 511) // 512) * 64
     scale = np.float32(np.max(np.abs(rows)))
+    if not np.isfinite(scale) or np.any((rows != 0) & (np.abs(rows) != scale)):
+        raise QuantError("I1_S/I2_S require fake-quantized weights with one finite magnitude")
 
     # 注意：padding 位必须保持 0。若先建零填充的 float 行再整体做 `>= 0`，
     # padding 位会全部变成 1，与 C 端 memset(0) 的布局不一致。

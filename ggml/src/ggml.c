@@ -3551,10 +3551,20 @@ struct ggml_tensor * ggml_cont_4d(
 
 // ggml_reshape
 
+// Row padding and the shared scale suffix cannot be represented by a
+// row slice or by a reshape that changes the logical row width.
+static bool ggml_can_view_rows(const struct ggml_tensor * a, int64_t width, int64_t rows, size_t offset) {
+    return (a->type != GGML_TYPE_I1_S && a->type != GGML_TYPE_I2_S) ||
+           (width == a->ne[0] && rows == ggml_nrows(a) && offset == 0);
+}
+
 struct ggml_tensor * ggml_reshape(
         struct ggml_context * ctx,
         struct ggml_tensor * a,
         struct ggml_tensor * b) {
+    if (!ggml_can_view_rows(a, b->ne[0], ggml_nrows(a), 0)) {
+        return NULL;
+    }
     GGML_ASSERT(ggml_is_contiguous(a));
     // as only the shape of b is relevant, and not its memory layout, b is allowed to be non contiguous.
     GGML_ASSERT(ggml_nelements(a) == ggml_nelements(b));
@@ -3576,6 +3586,9 @@ struct ggml_tensor * ggml_reshape_1d(
     GGML_ASSERT(ggml_nelements(a) == ne0);
 
     const int64_t ne[1] = { ne0 };
+    if (!ggml_can_view_rows(a, ne0, ggml_nrows(a), 0)) {
+        return NULL;
+    }
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 1, ne, a, 0);
     ggml_format_name(result, "%s (reshaped)", a->name);
 
@@ -3594,6 +3607,9 @@ struct ggml_tensor * ggml_reshape_2d(
     GGML_ASSERT(ggml_nelements(a) == ne0*ne1);
 
     const int64_t ne[2] = { ne0, ne1 };
+    if (!ggml_can_view_rows(a, ne0, ggml_nrows(a), 0)) {
+        return NULL;
+    }
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 2, ne, a, 0);
     ggml_format_name(result, "%s (reshaped)", a->name);
 
@@ -3613,6 +3629,9 @@ struct ggml_tensor * ggml_reshape_3d(
     GGML_ASSERT(ggml_nelements(a) == ne0*ne1*ne2);
 
     const int64_t ne[3] = { ne0, ne1, ne2 };
+    if (!ggml_can_view_rows(a, ne0, ggml_nrows(a), 0)) {
+        return NULL;
+    }
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 3, ne, a, 0);
     ggml_format_name(result, "%s (reshaped)", a->name);
 
@@ -3633,6 +3652,9 @@ struct ggml_tensor * ggml_reshape_4d(
     GGML_ASSERT(ggml_nelements(a) == ne0*ne1*ne2*ne3);
 
     const int64_t ne[4] = { ne0, ne1, ne2, ne3 };
+    if (!ggml_can_view_rows(a, ne0, ggml_nrows(a), 0)) {
+        return NULL;
+    }
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 4, ne, a, 0);
     ggml_format_name(result, "%s (reshaped)", a->name);
 
@@ -3666,6 +3688,9 @@ struct ggml_tensor * ggml_view_1d(
         struct ggml_tensor  * a,
         int64_t               ne0,
         size_t                offset) {
+    if (!ggml_can_view_rows(a, ne0, 1, offset)) {
+        return NULL;
+    }
     struct ggml_tensor * result = ggml_view_impl(ctx, a, 1, &ne0, offset);
 
     return result;
@@ -3682,6 +3707,9 @@ struct ggml_tensor * ggml_view_2d(
         size_t                offset) {
     const int64_t ne[2] = { ne0, ne1 };
 
+    if (!ggml_can_view_rows(a, ne0, ne1, offset)) {
+        return NULL;
+    }
     struct ggml_tensor * result = ggml_view_impl(ctx, a, 2, ne, offset);
 
     result->nb[1] = nb1;
@@ -3704,6 +3732,9 @@ struct ggml_tensor * ggml_view_3d(
         size_t                offset) {
     const int64_t ne[3] = { ne0, ne1, ne2 };
 
+    if (!ggml_can_view_rows(a, ne0, ne1*ne2, offset)) {
+        return NULL;
+    }
     struct ggml_tensor * result = ggml_view_impl(ctx, a, 3, ne, offset);
 
     result->nb[1] = nb1;
@@ -3728,6 +3759,9 @@ struct ggml_tensor * ggml_view_4d(
         size_t                offset) {
     const int64_t ne[4] = { ne0, ne1, ne2, ne3 };
 
+    if (!ggml_can_view_rows(a, ne0, ne1*ne2*ne3, offset)) {
+        return NULL;
+    }
     struct ggml_tensor * result = ggml_view_impl(ctx, a, 4, ne, offset);
 
     result->nb[1] = nb1;
@@ -6982,7 +7016,8 @@ void ggml_build_backward_expand(
 static void * incr_ptr_aligned(void ** p, size_t size, size_t align) {
     void * ptr = *p;
     ptr = (void *) GGML_PAD((uintptr_t) ptr, align);
-    *p = (void *) ((char *) ptr + size);
+    // Size-only graph planning starts at address zero. Keep offsets integral.
+    *p = (void *) ((uintptr_t) ptr + size);
     return ptr;
 }
 
@@ -7588,6 +7623,15 @@ size_t ggml_quantize_chunk(
                int64_t   nrows,
                int64_t   n_per_row,
            const float * imatrix) {
+    // A packed tensor has exactly one global scale. Partial chunks cannot
+    // determine it, and independently written suffixes would overlap.
+    if (type == GGML_TYPE_I2_S || type == GGML_TYPE_I1_S) {
+        if (start != 0 || nrows <= 0 || n_per_row <= 0 || nrows > INT64_MAX / n_per_row ||
+                (uint64_t) nrows > (SIZE_MAX - 32) / ggml_row_size(type, n_per_row)) {
+            return 0;
+        }
+    }
+
     const int64_t n = (int64_t) nrows * n_per_row;
 
     if (ggml_quantize_requires_imatrix(type)) {
@@ -7596,12 +7640,6 @@ size_t ggml_quantize_chunk(
 
     GGML_ASSERT(start % type_traits[type].blck_size == 0);
     GGML_ASSERT(start % n_per_row == 0);
-
-    // I2_S and I1_S carry one scale suffix for the complete logical tensor.
-    // They therefore cannot be split into independently quantized chunks:
-    // every chunk would calculate a different scale and append an overlapping
-    // suffix.  Their caller must pass every row at once.
-    GGML_ASSERT((type != GGML_TYPE_I2_S && type != GGML_TYPE_I1_S) || start == 0);
 
     ggml_quantize_init(type); // this is noop if already initialized
 
@@ -7658,7 +7696,7 @@ size_t ggml_quantize_chunk(
     }
 
     if (type == GGML_TYPE_I2_S || type == GGML_TYPE_I1_S) {
-        GGML_ASSERT(result == nrows * row_size + 32);
+        GGML_ASSERT(result == 0 || result == nrows * row_size + 32);
     } else {
         GGML_ASSERT(result == nrows * row_size);
     }

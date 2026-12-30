@@ -3,6 +3,7 @@ import unittest
 from pathlib import Path
 
 import numpy as np
+from gguf.quants import QuantError
 
 from gguf import MODEL_ARCH, get_tensor_name_map
 from gguf import GGMLQuantizationType as Type, GGUFReader, GGUFWriter, quantize
@@ -14,6 +15,12 @@ class PackedTensorTest(unittest.TestCase):
         for prefix, name in (('self_attn', 'attn_sub_norm'), ('mlp', 'ffn_sub_norm')):
             key = f'model.layers.29.{prefix}.{name}.weight'
             self.assertEqual(names.get_name(key, try_suffixes=('.weight',)), f'blk.29.{name}.weight')
+
+    def test_reject_raw_weights(self):
+        for dtype in (Type.I1_S, Type.I2_S):
+            for value in (0.1, np.nan, np.inf):
+                with self.assertRaises(QuantError):
+                    quantize(np.array([[1., value, 0., 0.]], dtype=np.float32), dtype)
 
     def test_round_trip(self):
         with tempfile.TemporaryDirectory() as directory:

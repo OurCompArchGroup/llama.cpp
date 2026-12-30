@@ -46,6 +46,18 @@ static void ggml_compute_forward_dup_same_cont(
     GGML_ASSERT(ggml_is_contiguous(dst) && ggml_is_contiguous(src0));
     GGML_ASSERT(src0->type == dst->type);
 
+    if (ggml_is_i_s(src0->type)) {
+        // Row padding and the tensor-wide scale are part of the copy.
+        const size_t bytes = ggml_nbytes(src0);
+        const size_t chunk = bytes / params->nth;
+        const size_t start = chunk * params->ith;
+        const size_t end = params->ith + 1 == params->nth ? bytes : start + chunk;
+        if (dst->data != src0->data && end > start) {
+            memcpy((char *) dst->data + start, (const char *) src0->data + start, end - start);
+        }
+        return;
+    }
+
     const size_t nb0 = ggml_type_size(src0->type);
 
     const int ith = params->ith; // thread index

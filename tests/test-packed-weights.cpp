@@ -1,0 +1,82 @@
+#include "ggml.h"
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
+
+#include <algorithm>
+#include <cstring>
+#include <vector>
+
+static ggml_status compute(ggml_context * ctx, ggml_tensor * result, int threads = 2) {
+    auto * graph = ggml_new_graph(ctx);
+    ggml_build_forward_expand(graph, result);
+    return ggml_graph_compute_with_ctx(ctx, graph, threads);
+}
+
+static void test_copy(ggml_type type, int k, int threads) {
+    auto * ctx = ggml_init({ 4 << 20, nullptr, false });
+    auto * src = ggml_new_tensor_2d(ctx, type, k, 2);
+    const size_t bytes = ggml_nbytes(src);
+    memset(src->data, 0x51, bytes);
+    auto * target = ggml_dup_tensor(ctx, src);
+    for (auto * result : { ggml_dup(ctx, src), ggml_cont(ctx, src), ggml_cpy(ctx, src, target) }) {
+        std::vector<unsigned char> dst(bytes + 64, 0xac);
+        result->data = dst.data() + 32;
+        GGML_ASSERT(compute(ctx, result, threads) == GGML_STATUS_SUCCESS);
+        for (size_t i = 0; i < dst.size(); ++i) {
+            GGML_ASSERT(dst[i] == (32 <= i && i < bytes + 32 ? 0x51 : 0xac));
+        }
+    }
+    ggml_free(ctx);
+}
+
+static void test_contract(ggml_backend_t cpu, ggml_type type) {
+    auto * ctx = ggml_init({ 8 << 20, nullptr, false });
+    auto * w = ggml_new_tensor_3d(ctx, type, 4, 2, 2);
+    float values[16] = { 1.f, 0.1f };
+    memset(w->data, 0xac, ggml_nbytes(w));
+    GGML_ASSERT(ggml_quantize_chunk(type, values, w->data, 0, 4, 4, nullptr) == 0);
+    GGML_ASSERT(ggml_quantize_chunk(type, values, w->data, 4, 3, 4, nullptr) == 0);
+    GGML_ASSERT(*(unsigned char *) w->data == 0xac);
+    values[1] = -1.f;
+    values[15] = 1.f;
+    GGML_ASSERT(ggml_quantize_chunk(type, values, w->data, 0, 4, 4, nullptr) == ggml_nbytes(w));
+    auto * decoded = ggml_cast(ctx, w, GGML_TYPE_F32);
+    GGML_ASSERT(compute(ctx, decoded) == GGML_STATUS_SUCCESS);
+    auto * data = (float *) decoded->data;
+    GGML_ASSERT(data[0] == 1 && data[1] == -1 && data[15] == 1);
+    auto * a = ggml_new_tensor_2d(ctx, type, 512, 3);
+    auto * row = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 512, 1);
+    auto * ids = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, 1);
+    auto reject = [&](ggml_tensor * op) {
+        GGML_ASSERT(!ggml_backend_supports_op(cpu, op));
+        GGML_ASSERT(compute(ctx, op) == GGML_STATUS_FAILED);
+    };
+    for (int i = 0; i < 3; ++i) {
+        auto * v = ggml_view_2d(ctx, a, 512, 1, a->nb[1], i * a->nb[1]);
+        GGML_ASSERT(v == nullptr);
+    }
+    GGML_ASSERT(ggml_reshape_2d(ctx, a, 768, 2) == nullptr);
+    reject(ggml_set_rows(ctx, a, row, ids));
+    reject(ggml_set_rows(ctx, a, row, ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1)));
+    reject(ggml_cast(ctx, row, type));
+    reject(ggml_mul_mat(ctx, a, ggml_new_tensor_2d(ctx, GGML_TYPE_I8, 512, 1)));
+    *(int32_t *) ids->data = 1;
+    std::fill_n((float *) row->data, 512, 1.f);
+    for (auto t : { GGML_TYPE_F16, GGML_TYPE_F32 }) {
+        auto * op = ggml_set_rows(ctx, ggml_new_tensor_2d(ctx, t, 512, 3), row, ids);
+        GGML_ASSERT(ggml_backend_supports_op(cpu, op) && compute(ctx, op) == GGML_STATUS_SUCCESS);
+    }
+    ggml_free(ctx);
+}
+
+int main() {
+    auto cpu = ggml_backend_cpu_init();
+    for (auto t : { GGML_TYPE_I1_S, GGML_TYPE_I2_S }) {
+        for (int k : { 1, 127, 128, 129, 511, 512, 513 }) {
+            test_copy(t, k, 1);
+            test_copy(t, k, 3);
+        }
+        test_contract(cpu, t);
+    }
+    ggml_backend_free(cpu);
+}

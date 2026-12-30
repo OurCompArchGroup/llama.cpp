@@ -2280,12 +2280,18 @@ size_t quantize_i2_s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     uint8_t * out = (uint8_t *) dst;
     const size_t row_size = ggml_row_size(GGML_TYPE_I2_S, n_per_row);
 
-    double max = 0.0;
+    // This encodes an already fake-quantized tensor. A second magnitude
+    // means the caller supplied raw weights or independent per-plane scales.
+    float scale = 0.0f;
     for (int64_t i = 0; i < n; ++i) {
-        max = MAX(max, fabs((double) src[i]));
+        const float v = fabsf(src[i]);
+        if (!isfinite(v) || (v != 0 && scale != 0 && v != scale)) {
+            return 0;
+        }
+        if (v != 0) {
+            scale = v;
+        }
     }
-
-    const float scale = (float) max;
     // Code 01 denotes zero.  Initialize every complete row-local block with
     // it so the physical tail of a partial final block is safe for kernels
     // that consume a full K tile.
@@ -2302,8 +2308,8 @@ size_t quantize_i2_s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
                 const int group_pos = (int) (j % 32);
                 const float v = row_src[row_offset + j];
                 uint8_t q = 1;
-                if (fabsf(v) >= 1e-6f) {
-                    q = (v * scale > 0.0f) ? 2 : 0;
+                if (v != 0.0f) {
+                    q = (v > 0.0f) ? 2 : 0;
                 }
                 const uint8_t shift = (uint8_t) (6 - 2 * group_idx);
                 const uint8_t mask = (uint8_t) (0x3u << shift);
@@ -2360,12 +2366,18 @@ size_t quantize_i1_s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
     uint8_t * out = (uint8_t *) dst;
     const size_t row_size = ggml_row_size(GGML_TYPE_I1_S, n_per_row);
 
-    double max = 0.0;
+    // This encodes an already fake-quantized tensor. A second magnitude
+    // means the caller supplied raw weights or independent per-plane scales.
+    float scale = 0.0f;
     for (int64_t i = 0; i < n; ++i) {
-        max = MAX(max, fabs((double) src[i]));
+        const float v = fabsf(src[i]);
+        if (!isfinite(v) || (v != 0 && scale != 0 && v != scale)) {
+            return 0;
+        }
+        if (v != 0) {
+            scale = v;
+        }
     }
-
-    const float scale = (float) max;
     // A zero bit encodes "no contribution" in the I1PACK8 hardware format.
     // Padding is therefore left at zero so a full 512-bit panel load of a
     // short row behaves like a zero weight tail.
