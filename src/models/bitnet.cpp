@@ -34,7 +34,7 @@ llm_build_bitnet::llm_build_bitnet(const llama_model & model, const llm_graph_pa
     // FFN as an intermediate layer would. Gather the requested output rows
     // after the block so the action head still sees the same rows.
     const char * full_ffn = std::getenv("BITVLA_SINGLE_LAYER_FULL_FFN");
-    const bool gather_after_ffn = is_bitnet_25 && cparams.embeddings && n_layer == 1 &&
+    const bool gather_after_ffn = hparams.bitvla && cparams.embeddings && n_layer == 1 &&
         full_ffn != nullptr && std::strcmp(full_ffn, "1") == 0;
 
     for (int il = 0; il < n_layer; ++il) {
@@ -217,7 +217,7 @@ llm_build_bitnet::llm_build_bitnet(const llama_model & model, const llm_graph_pa
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    if (is_bitnet_25 && cparams.embeddings) {
+    if (hparams.bitvla && cparams.embeddings) {
         ggml_build_forward_expand(gf, cur);
         return;
     }

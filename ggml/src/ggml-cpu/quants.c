@@ -104,7 +104,7 @@ void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, 
     quantize_row_tq2_0_ref(x, y, k);
 }
 
-void quantize_row_i8_s(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k, float * act_scale, int32_t * act_sum) {
+void quantize_row_i8_s(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k, float * act_scale) {
     int8_t * dst = (int8_t *) y;
 
     double max = 1e-5;
@@ -113,18 +113,15 @@ void quantize_row_i8_s(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
     }
 
     const float scale = (float) (127.0 / max);
-    int32_t sum = 0;
     for (int64_t i = 0; i < k; ++i) {
         // Round the FP32 product. Adding a float bias can fuse into an FMA
         // and change half-way cases relative to the packed backend.
         int v = (int) nearbyintf(x[i] * scale);
         v = MAX(-128, MIN(127, v));
         dst[i] = (int8_t) v;
-        sum += v;
     }
 
     act_scale[0] = scale;
-    act_sum[0] = sum;
 }
 
 // BitVLA v2: 4-bit absmean activation quantization (AbsMeanPerTokenQuant in the
@@ -132,7 +129,7 @@ void quantize_row_i8_s(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
 // q = clamp(round(x*s), -8, 7).  Unlike the 8-bit absmax path above this is not
 // idempotent, so the graph must feed raw F32 activations (no graph-level fake
 // quant in front of it).
-void quantize_row_i8_s_a4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k, float * act_scale, int32_t * act_sum) {
+void quantize_row_i8_s_a4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k, float * act_scale) {
     int8_t * dst = (int8_t *) y;
 
     double mean = 0.0;
@@ -142,18 +139,15 @@ void quantize_row_i8_s_a4(const float * GGML_RESTRICT x, void * GGML_RESTRICT y,
     mean = MAX(mean / k, 1e-5);
 
     const float scale = (float) (2.6457513110645907 / mean); // sqrt(7)
-    int32_t sum = 0;
     for (int64_t i = 0; i < k; ++i) {
         // Round the FP32 product. Adding a float bias can fuse into an FMA
         // and change half-way cases relative to the packed backend.
         int v = (int) nearbyintf(x[i] * scale);
         v = MAX(-8, MIN(7, v));
         dst[i] = (int8_t) v;
-        sum += v;
     }
 
     act_scale[0] = scale;
-    act_sum[0] = sum;
 }
 
 //===================================== Q8_K ==============================================
@@ -490,9 +484,8 @@ void ggml_vec_dot_i2_i8_s(int n, float * GGML_RESTRICT s, size_t bs, const void 
     }
 }
 
-// I1_S: returns the raw S = sum(bit ? y : 0) with bit in {0,1}.  The caller
-// converts to the logical binary value with 2*S - sum(y), i.e. the same
-// offset correction the I1PACK8 hardware path needs.
+// Accumulate the signed product exactly. Converting the unsigned dot and
+// activation sum to float separately can lose a unit above 2^24.
 void ggml_vec_dot_i1_i8_s(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
     GGML_UNUSED(bs);
     GGML_UNUSED(by);
@@ -508,11 +501,11 @@ void ggml_vec_dot_i1_i8_s(int n, float * GGML_RESTRICT s, size_t bs, const void 
         for (; i + 8 <= n; i += 8) {
             const uint8_t b = xr[i >> 3];
             for (int bit = 0; bit < 8; ++bit) {
-                sum += ((b >> bit) & 1) * (int32_t) y[i + bit];
+                sum += ((b >> bit) & 1) ? y[i + bit] : -y[i + bit];
             }
         }
         for (; i < n; ++i) {
-            sum += ((xr[i >> 3] >> (i & 7)) & 1) ? (int32_t) y[i] : 0;
+            sum += ((xr[i >> 3] >> (i & 7)) & 1) ? y[i] : -y[i];
         }
 
         s[row] = (float) sum;

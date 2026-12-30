@@ -86,6 +86,7 @@ struct clip_hparams {
     int32_t custom_image_max_tokens = -1;
 
     // Optional action policy stored alongside a multimodal projector.
+    int32_t bitvla_n_layer = 0; // validated debug limit, full count by default
     bool bitvla_v2 = false;
     bool bitvla_v_sequence = false;
     bool bitvla_binary_fa = false;

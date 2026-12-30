@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -27,8 +28,24 @@
 
 using json = nlohmann::ordered_json;
 
-static constexpr llama_token BITVLA_STOP_TOKEN = 128001;
-static constexpr llama_token BITVLA_PROPRIO_TOKEN = 128011;
+static llama_token action_token(const llama_model * model, const char * key, llama_token fallback) {
+    char text[32];
+    const int n = llama_model_meta_val_str(model, key, text, sizeof(text));
+    llama_token id = fallback;
+    if (n >= 0) {
+        if (n >= int(sizeof(text))) {
+            throw std::runtime_error(std::string("invalid token metadata: ") + key);
+        }
+        const auto result = std::from_chars(text, text + n, id);
+        if (result.ec != std::errc() || result.ptr != text + n) {
+            throw std::runtime_error(std::string("invalid token metadata: ") + key);
+        }
+    }
+    if (id < 0 || id >= llama_vocab_n_tokens(llama_model_get_vocab(model))) {
+        throw std::runtime_error(std::string("token outside vocabulary: ") + key);
+    }
+    return id;
+}
 
 struct bitvla_options {
     std::vector<float> proprio;
@@ -459,6 +476,10 @@ int main(int argc, char ** argv) {
         }
         char recipe[16] = {};
         const int32_t length = llama_model_meta_val_str(model, "bitvla.quant_version", recipe, sizeof(recipe));
+        const char * legacy = std::getenv("BITVLA_QUANT");
+        if (length <= 0 && (!legacy || !*legacy)) {
+            throw std::runtime_error("legacy BitVLA text models require BITVLA_QUANT=v1 or v2");
+        }
         if (length >= int32_t(sizeof(recipe)) || bitvla_use_v2(length > 0 ? recipe : "") != info.quant_v2) {
             throw std::runtime_error("BitVLA text and vision recipes disagree");
         }
@@ -468,6 +489,31 @@ int main(int argc, char ** argv) {
                 (int) options.proprio.size() != info.proprio_dim) {
             LOG_ERR("BitVLA model or proprio dimensions do not match\n");
             return 1;
+        }
+
+        const auto stop_token = action_token(model, "bitvla.stop_token_id", 128001);
+        const auto proprio_token = action_token(model, "bitvla.proprio_token_id", 128011);
+        char stored[32] = {};
+        const int mask_size = llama_model_meta_val_str(model, "bitvla.llm_attention", stored, sizeof(stored));
+        if (mask_size >= int(sizeof(stored))) {
+            throw std::runtime_error("invalid bitvla.llm_attention");
+        }
+        std::string mask = stored;
+        if (mask_size < 0) {
+            // 1105 exports have axis metadata. Older 0921 exports do not.
+            mask = llama_model_meta_val_str(model, "bitvla.llm_v_quant_axis", stored, sizeof(stored)) > 0
+                 ? "causal" : "bidirectional";
+        }
+        const char * override_mask = std::getenv("BITVLA_LLM_ATTENTION");
+        if (override_mask && *override_mask) {
+            mask = override_mask;
+        }
+        if (mask != "causal" && mask != "bidirectional") {
+            throw std::runtime_error("BITVLA_LLM_ATTENTION must be causal or bidirectional");
+        }
+        const char * stop = std::getenv("BITVLA_STOP_AFTER_VISION");
+        if (stop && *stop && std::strcmp(stop, "0") && std::strcmp(stop, "1")) {
+            throw std::runtime_error("BITVLA_STOP_AFTER_VISION must be 0 or 1");
         }
 
         normalization_stats stats;
@@ -527,7 +573,7 @@ int main(int argc, char ** argv) {
                 size_t n_tokens = 0;
                 const llama_token * tokens = mtmd_input_chunk_get_tokens_text(chunk, &n_tokens);
                 for (size_t j = 0; j < n_tokens; ++j) {
-                    if (tokens[j] == BITVLA_PROPRIO_TOKEN) {
+                    if (tokens[j] == proprio_token) {
                         append_embedding(proprio_embedding.data());
                         ++n_proprio_tokens;
                     } else {
@@ -563,18 +609,15 @@ int main(int argc, char ** argv) {
             return 1;
         }
 
-        if (const char * stop = std::getenv("BITVLA_STOP_AFTER_VISION")) {
-            if (stop[0] != '\0' && std::strcmp(stop, "0") != 0) {
-                LOG_INF("BITVLA_STOP_AFTER_VISION: skipping language model after %d image tokens\n",
-                        n_image_tokens);
-                log_elapsed("infer_vision_only", t_infer_begin);
-                return 0;
-            }
+        if (stop && std::strcmp(stop, "1") == 0) {
+            LOG_INF("BITVLA_VISION_ONLY image_tokens=%d actions=0\n", n_image_tokens);
+            log_elapsed("infer_vision_only", t_infer_begin);
+            return 0;
         }
 
         const int action_start = (int) input_embeddings.size() / n_embd;
         input_embeddings.resize(input_embeddings.size() + (size_t) n_action_tokens * n_embd, 0.0f);
-        if (llama_model_get_token_embedding(model, BITVLA_STOP_TOKEN, token_embedding.data()) != 0) {
+        if (llama_model_get_token_embedding(model, stop_token, token_embedding.data()) != 0) {
             LOG_ERR("failed to read the BitVLA stop-token embedding\n");
             return 1;
         }
@@ -611,17 +654,6 @@ int main(int argc, char ** argv) {
 
         llama_memory_clear(llama_get_memory(lctx), true);
         llama_set_embeddings(lctx, true);
-        // 0921 explicitly enabled bidirectional language attention. The
-        // 1105 action model uses the default causal mask, independent of
-        // which V reduction axis was selected. Vision remains bidirectional.
-        char stored_axis[16] = {};
-        const bool has_axis = llama_model_meta_val_str(model, "bitvla.llm_v_quant_axis",
-                                                      stored_axis, sizeof(stored_axis)) > 0;
-        const char * mask_env = std::getenv("BITVLA_LLM_ATTENTION");
-        const std::string mask = mask_env && *mask_env ? mask_env : (has_axis ? "causal" : "bidirectional");
-        if (mask != "causal" && mask != "bidirectional") {
-            throw std::runtime_error("BITVLA_LLM_ATTENTION must be causal or bidirectional");
-        }
         LOG_INF("BitVLA language attention=%s\n", mask.c_str());
         llama_set_causal_attn(lctx, mask == "causal");
         llm_dump.occurrences.clear();

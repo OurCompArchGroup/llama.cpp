@@ -2,12 +2,14 @@
 #include "llama.h"
 
 #include <algorithm>
+#include <cstring>
 #include <cstdio>
 #include <vector>
 
 int main(int argc, char ** argv) {
-    if (argc != 2) {
-        std::fprintf(stderr, "usage: test-bitvla-state MODEL.gguf\n");
+    const bool no_offload = argc == 3 && std::strcmp(argv[2], "--no-offload-kqv") == 0;
+    if (argc != 2 && !no_offload) {
+        std::fprintf(stderr, "usage: test-bitvla-state MODEL.gguf [--no-offload-kqv]\n");
         return 1;
     }
     ggml_backend_load_all();
@@ -19,6 +21,7 @@ int main(int argc, char ** argv) {
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     params.n_ctx = params.n_batch = params.n_ubatch = 256;
     params.n_threads = params.n_threads_batch = 1;
+    params.offload_kqv = !no_offload;
     params.kv_unified = true;
     params.n_seq_max = 2;
     auto * ctx = llama_init_from_model(model, params);
@@ -62,6 +65,12 @@ int main(int argc, char ** argv) {
     GGML_ASSERT(llama_memory_seq_rm(mem, 0, 2, -1));
     GGML_ASSERT(step() == expected);
     llama_memory_clear(mem, true);
+    // A legacy snapshot begins with the number of streams (one here).
+    uint32_t streams = 1;
+    auto untagged = seq;
+    std::memcpy(untagged.data(), &streams, sizeof(streams));
+    GGML_ASSERT(llama_state_seq_set_data(ctx, untagged.data(), untagged.size(), 0) == 0);
+    GGML_ASSERT(llama_memory_seq_pos_max(mem, 0) == -1);
     GGML_ASSERT(llama_state_seq_set_data(ctx, seq.data(), seq.size(), 0) == seq.size());
     GGML_ASSERT(step() == expected);
     llama_memory_clear(mem, true);

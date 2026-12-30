@@ -1842,16 +1842,19 @@ void llama_model::load_hparams(llama_model_loader & ml) {
             {
                 std::string recipe;
                 ml.get_key("bitvla.quant_version", recipe, false);
-                hparams.bitvla = !recipe.empty() || std::getenv("BITVLA_QUANT") != nullptr;
-                hparams.bitvla_v2 = bitvla_use_v2(recipe);
-                std::string axis;
-                ml.get_key("bitvla.llm_v_quant_axis", axis, false);
-                hparams.bitvla_v_sequence = bitvla_v_sequence(hparams.bitvla_v2, axis, "BITVLA_LLM_V_QUANT_AXIS");
-                hparams.bitvla_binary_fa = hparams.bitvla && bitvla_binary_fa(hparams.bitvla_v2, "BITVLA_LLM_FA_MODE");
-                hparams.bitvla_direct = hparams.bitvla_binary_fa && hparams.bitvla_v_sequence && bitvla_direct_pack();
-                LLAMA_LOG_INFO("BitVLA recipe=%s llm_v_quant_axis=%s stored=%s kv_bits=%d\n",
-                        hparams.bitvla_v2 ? "v2" : "v1", hparams.bitvla_v_sequence ? "sequence" : "head_dim",
-                        axis.empty() ? "legacy" : axis.c_str(), hparams.bitvla_v2 ? 1 : 32);
+                const char * legacy = std::getenv("BITVLA_QUANT");
+                hparams.bitvla = !recipe.empty() || (legacy && *legacy);
+                if (hparams.bitvla) {
+                    hparams.bitvla_v2 = bitvla_use_v2(recipe);
+                    std::string axis;
+                    ml.get_key("bitvla.llm_v_quant_axis", axis, false);
+                    hparams.bitvla_v_sequence = bitvla_v_sequence(hparams.bitvla_v2, axis, "BITVLA_LLM_V_QUANT_AXIS");
+                    hparams.bitvla_binary_fa = bitvla_binary_fa(hparams.bitvla_v2, "BITVLA_LLM_FA_MODE");
+                    hparams.bitvla_direct = hparams.bitvla_binary_fa && hparams.bitvla_v_sequence && bitvla_direct_pack();
+                    LLAMA_LOG_INFO("BitVLA recipe=%s llm_v_quant_axis=%s stored=%s kv_bits=%d\n",
+                            hparams.bitvla_v2 ? "v2" : "v1", hparams.bitvla_v_sequence ? "sequence" : "head_dim",
+                            axis.empty() ? "legacy" : axis.c_str(), hparams.bitvla_v2 ? 1 : 32);
+                }
                 ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
 
                 switch (hparams.n_layer) {

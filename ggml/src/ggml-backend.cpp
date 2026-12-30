@@ -1498,7 +1498,8 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     std::vector<int32_t> ids;
     std::vector<ggml_bitset_t> used_ids;
 
-    const bool trace = getenv("GGML_SCHED_TRACE") != nullptr;
+    const char * trace_env = getenv("GGML_SCHED_TRACE");
+    const bool trace = trace_env && trace_env[0] && strcmp(trace_env, "0") != 0;
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;

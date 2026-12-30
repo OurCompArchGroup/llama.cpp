@@ -212,6 +212,16 @@ static void ggml_cpu_dot_f32(int n, float * s, size_t bs, const void * x, size_t
     ggml_vec_dot_f32(n, s, bs, x, bx, y, by, nrc);
 }
 
+static void ggml_cpu_dot_f16(int n, float * s, size_t bs, const void * x, size_t bx,
+                              const void * y, size_t by, int nrc) {
+    ggml_vec_dot_f16(n, s, bs, (ggml_fp16_t *) x, bx, (ggml_fp16_t *) y, by, nrc);
+}
+
+static void ggml_cpu_dot_bf16(int n, float * s, size_t bs, const void * x, size_t bx,
+                              const void * y, size_t by, int nrc) {
+    ggml_vec_dot_bf16(n, s, bs, (ggml_bf16_t *) x, bx, (ggml_bf16_t *) y, by, nrc);
+}
+
 static void ggml_cpu_from_float_fp16(const float * x, void * y, int64_t n) {
     ggml_cpu_fp32_to_fp16(x, y, n);
 }
@@ -233,7 +243,7 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_F16] = {
         .from_float               = ggml_cpu_from_float_fp16,
-        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_f16,
+        .vec_dot                  = ggml_cpu_dot_f16,
         .vec_dot_type             = GGML_TYPE_F16,
         .nrows                    = 1,
     },
@@ -388,7 +398,7 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
     },
     [GGML_TYPE_BF16] = {
         .from_float               = ggml_cpu_from_float_bf16,
-        .vec_dot                  = (ggml_vec_dot_t) ggml_vec_dot_bf16,
+        .vec_dot                  = ggml_cpu_dot_bf16,
         .vec_dot_type             = GGML_TYPE_BF16,
         .nrows                    = 1,
     },
@@ -1209,7 +1219,6 @@ static void ggml_compute_forward_mul_mat_one_chunk(
         ? (const float *) ((const uint8_t *) src0->data + ggml_row_size(type, ne00) * ggml_nrows(src0))
         : NULL;
     const float * act_scales = is_bitvla_weight && src1->type != vec_dot_type ? (const float *) ((const char *) params->wdata + GGML_PAD(ne13*row_size*ne11*ne12, sizeof(float))) : NULL;
-    const int32_t * act_sums = is_bitvla_weight && src1->type != vec_dot_type ? (const int32_t *) ((const char *) act_scales + ne13*ne11*ne12*sizeof(float)) : NULL;
 
     assert(ne12 % ne02 == 0);
     assert(ne13 % ne03 == 0);
@@ -1261,12 +1270,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                         vec_dot(ne00, &tmp[ir0 - iir0], 0,
                                 src0_row + ir0 * nb01, nb01,
                                 src1_col, 0, 1);
-                        // I1_S stores 0/1 bits that mean -1/+1, so the raw
-                        // dot product needs its offset removed: 2*S - sum(a).
-                        const float dot = type == GGML_TYPE_I1_S
-                            ? 2.0f * tmp[ir0 - iir0] - (float) act_sums[i2_idx]
-                            : tmp[ir0 - iir0];
-                        tmp[ir0 - iir0] = dot * (1.0f / act_scales[i2_idx]) * (*global_scale);
+                        tmp[ir0 - iir0] = tmp[ir0 - iir0] * (1.0f / act_scales[i2_idx]) * (*global_scale);
                     } else {
                         vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                     }
@@ -1314,7 +1318,8 @@ void ggml_compute_forward_mul_mat(
     // nb01 >= nb00 - src0 is not transposed
     //   compute by src0 rows
 
-    // TODO: extract to "extra_op"
+    // Packed rows can be shorter than K bytes. Neither llamafile path supports this layout.
+    const bool is_bitvla_weight = src0->type == GGML_TYPE_I2_S || src0->type == GGML_TYPE_I1_S;
 #if GGML_USE_LLAMAFILE
     // broadcast factors
     const int64_t r2 = ne12 / ne02;
@@ -1322,7 +1327,7 @@ void ggml_compute_forward_mul_mat(
 
     const bool src1_cont = ggml_is_contiguous(src1);
 
-    if (src1_cont) {
+    if (src1_cont && !is_bitvla_weight) {
         for (int64_t i13 = 0; i13 < ne13; i13++)
             for (int64_t i12 = 0; i12 < ne12; i12++)
                 if (!llamafile_sgemm(params,
@@ -1351,12 +1356,10 @@ UseGgmlGemm1:;
         const size_t nbw3 = nbw2*ne12;
 
         const size_t i2_rows = (size_t) ne11 * ne12 * ne13;
-        const bool is_bitvla_weight = src0->type == GGML_TYPE_I2_S || src0->type == GGML_TYPE_I1_S;
-        assert(params->wsize >= (is_bitvla_weight ? GGML_PAD(ne13*nbw3, sizeof(float)) + i2_rows * (sizeof(float) + sizeof(int32_t)) : ne13*nbw3));
+        assert(params->wsize >= (is_bitvla_weight ? GGML_PAD(ne13*nbw3, sizeof(float)) + i2_rows * sizeof(float) : ne13*nbw3));
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
         float   * act_scales = is_bitvla_weight ? (float   *) (wdata + GGML_PAD(ne13*nbw3, sizeof(float))) : NULL;
-        int32_t * act_sums   = is_bitvla_weight ? (int32_t *) ((char *) act_scales + i2_rows * sizeof(float)) : NULL;
 
     #if 0
         for (int64_t i13 = 0; i13 < ne13; ++i13) {
@@ -1372,8 +1375,6 @@ UseGgmlGemm1:;
         if (is_bitvla_weight) {
             // BitVLA v2: op_params[1] == 4 selects the 4-bit absmean activation
             // quantizer (A4); default (0) keeps the 8-bit absmax path (A8).
-            // The same quantizers serve I1_S weights: their act_sum supplies
-            // the binary offset correction in the epilogue.
             const int32_t act_bits = dst->op_params[1];
             for (int64_t i13 = 0; i13 < ne13; ++i13) {
                 for (int64_t i12 = 0; i12 < ne12; ++i12) {
@@ -1382,9 +1383,9 @@ UseGgmlGemm1:;
                         void * dst_row = (void *) (wdata + i13*nbw3 + i12*nbw2 + i11*nbw1);
                         const size_t i2_idx = (size_t) i13 * ne12 * ne11 + (size_t) i12 * ne11 + (size_t) i11;
                         if (act_bits == 4) {
-                            quantize_row_i8_s_a4(src1_row, dst_row, ne10, act_scales + i2_idx, act_sums + i2_idx);
+                            quantize_row_i8_s_a4(src1_row, dst_row, ne10, act_scales + i2_idx);
                         } else {
-                            quantize_row_i8_s(src1_row, dst_row, ne10, act_scales + i2_idx, act_sums + i2_idx);
+                            quantize_row_i8_s(src1_row, dst_row, ne10, act_scales + i2_idx);
                         }
                     }
                 }
@@ -1417,7 +1418,7 @@ UseGgmlGemm1:;
     ggml_barrier(params->threadpool);
 
 #if GGML_USE_LLAMAFILE
-    if (src1->type != vec_dot_type) {
+    if (!is_bitvla_weight && src1->type != vec_dot_type) {
         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
 
@@ -2939,7 +2940,7 @@ struct ggml_cplan ggml_graph_plan(
                             if (node->src[0]->type == GGML_TYPE_I2_S || node->src[0]->type == GGML_TYPE_I1_S) {
                                 cur = GGML_PAD(cur, sizeof(float));
                                 const size_t i2_rows = (size_t) node->src[1]->ne[1] * node->src[1]->ne[2] * node->src[1]->ne[3];
-                                cur += i2_rows * sizeof(float) + i2_rows * sizeof(int32_t);
+                                cur += i2_rows * sizeof(float);
                             }
                         }
                     } break;

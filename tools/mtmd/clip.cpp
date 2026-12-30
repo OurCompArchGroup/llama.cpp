@@ -236,8 +236,8 @@ static int clip_effective_n_layer(int n_layer) {
     }
     char * end = nullptr;
     const long parsed = strtol(env, &end, 10);
-    if (end == env || parsed <= 0) {
-        return n_layer;
+    if (*env < '0' || *env > '9' || *end || parsed <= 0 || parsed > n_layer) {
+        throw std::runtime_error("BITVLA_VIT_MAX_LAYER must be a positive layer count within this model");
     }
     if (parsed >= n_layer) {
         return n_layer;
@@ -273,7 +273,7 @@ clip_graph::clip_graph(clip_ctx * ctx, const clip_image_f32 & img) :
         n_embd(hparams.n_embd),
         n_head(hparams.n_head),
         d_head(n_embd / n_head),
-        n_layer(model.proj_type == PROJECTOR_TYPE_BITVLA ? clip_effective_n_layer(hparams.n_layer) : hparams.n_layer),
+        n_layer(model.proj_type == PROJECTOR_TYPE_BITVLA ? hparams.bitvla_n_layer : hparams.n_layer),
         n_mmproj_embd(clip_n_mmproj_embd(ctx)),
         eps(hparams.eps),
         kq_scale(1.0f / sqrtf((float)d_head)),
@@ -294,7 +294,8 @@ void clip_graph::cb(ggml_tensor * cur, const char * name, int il) const {
     // Qcur (reshape of the Q matmul) otherwise report stale or aliased data.
     const bool patch_target = !strcmp(name, "pixels") || !strcmp(name, "patch_bias") ||
                               (il == 0 && !strcmp(name, "layer_inp_normed"));
-    if (clip_dump_vit_enabled() && (!clip_dump_patch_only() || patch_target) && cur != nullptr &&
+    if (model.proj_type == PROJECTOR_TYPE_BITVLA && cur && clip_dump_vit_enabled() &&
+            (!clip_dump_patch_only() || patch_target) &&
             (il < 1 || (clip_dump_all_vit_layers() && strcmp(name, "layer_out") == 0))) {
         cur = ggml_dup(ctx0, cur);
         ggml_set_output(cur);
@@ -513,7 +514,7 @@ static void bitvla_unfold(ggml_tensor * dst, int ith, int nth, void *) {
 // returns tensor with shape [n_embd, n_patches]
 ggml_tensor * clip_graph::build_inp() {
     ggml_tensor * inp_raw = build_inp_raw();
-    if (clip_dump_vit_enabled()) {
+    if (model.proj_type == PROJECTOR_TYPE_BITVLA && clip_dump_vit_enabled()) {
         cb(inp_raw, "pixels", -1);
     }
     ggml_tensor * inp;
@@ -1202,6 +1203,8 @@ struct clip_model_loader {
             }
 
             if (model.proj_type == PROJECTOR_TYPE_BITVLA) {
+                // Validate experiment settings inside the loader's error boundary.
+                hparams.bitvla_n_layer = clip_effective_n_layer(hparams.n_layer);
                 std::string recipe;
                 get_string("bitvla.quant_version", recipe, false);
                 hparams.bitvla_v2 = bitvla_use_v2(recipe);
@@ -4022,7 +4025,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
         return false;
     }
 
-    if (clip_dump_vit_enabled()) {
+    if (ctx->model.proj_type == PROJECTOR_TYPE_BITVLA && clip_dump_vit_enabled()) {
         const char * dump_names[] = {
             "pos_embed",
             "layer_inp_normed-0",
@@ -4040,7 +4043,7 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
             names.insert(names.end(), {"kq_raw-0", "kq_softmax-0"});
         }
         if (clip_dump_all_vit_layers()) {
-            for (int il = 1; il < clip_effective_n_layer(ctx->model.hparams.n_layer); ++il) {
+            for (int il = 1; il < ctx->model.hparams.bitvla_n_layer; ++il) {
                 names.push_back("layer_out-" + std::to_string(il));
             }
         }
@@ -4051,6 +4054,10 @@ bool clip_image_batch_encode(clip_ctx * ctx, const int n_threads, const clip_ima
             ggml_tensor * t = ggml_graph_get_tensor(gf, name.c_str());
             if (t == nullptr || ggml_nbytes(t) == 0) {
                 LOG_WRN("%s: vit dump missing tensor %s\n", __func__, name.c_str());
+                continue;
+            }
+            if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+                LOG_WRN("%s: skipping non-contiguous or non-F32 dump %s\n", __func__, name.c_str());
                 continue;
             }
             std::vector<float> values((size_t) ggml_nelements(t));

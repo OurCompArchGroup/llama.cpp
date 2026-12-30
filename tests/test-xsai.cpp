@@ -420,9 +420,10 @@ static void test_cache_attention(ggml_backend_t device, ggml_backend_t cpu, ggml
 }
 
 // Strided Q/K/V, grouped query heads, a trailing masked cache region, and
-// two different choices of a single visible key across the 128-token boundary.
+// two single-key probes and a competing pair across the 128-token boundary.
 static void test_native_attention(ggml_backend_t device, ggml_flash_attn_mode mode) {
-    constexpr int d = 72, m = 2, n = 136, h = 4, kv = 2;
+    constexpr int d = 72, m = 4, n = 136, h = 4, kv = 2;
+    const bool raw = mode == GGML_FLASH_ATTN_BINARY_RAW;
     ggml_context_ptr ctx(ggml_init({ 1 << 20, nullptr, true }));
     auto * q = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, d, h, m);
     auto * k = ggml_new_tensor_3d(ctx.get(), GGML_TYPE_F32, d, kv, n);
@@ -434,6 +435,8 @@ static void test_native_attention(ggml_backend_t device, ggml_flash_attn_mode mo
     ggml_flash_attn_ext_set_mode(out, mode);
     ggml_flash_attn_ext_set_prec(out, GGML_PREC_F32);
     GGML_ASSERT(ggml_flash_attn_ext_get_mode(out) == mode);
+    auto * occupied = raw ? ggml_new_tensor_1d(ctx.get(), GGML_TYPE_F32, n) : nullptr;
+    out->src[5] = occupied;
     auto invalid = *out;
     invalid.src[4] = mask;
     GGML_ASSERT(!ggml_backend_supports_op(device, &invalid));
@@ -449,12 +452,27 @@ static void test_native_attention(ggml_backend_t device, ggml_flash_attn_mode mo
     GGML_ASSERT(buffer);
     ggml_backend_buffer_clear(buffer.get(), 0);
     std::vector<ggml_fp16_t> bias(n * m, ggml_fp32_to_fp16(-INFINITY));
-    bias[0] = bias[n + 128] = 0;
+    // Row 3 is fully masked. Key 64 is invisible but affects raw V scales.
+    bias[0] = bias[n + 128] = bias[2*n] = bias[2*n + 128] = 0;
+    std::vector<float> queries(m * h * d, 0.125f);
+    std::vector<float> live(n, 0);
+    live[0] = live[64] = live[128] = 1;
+    if (occupied) {
+        ggml_backend_tensor_set(occupied, live.data(), 0, ggml_nbytes(occupied));
+    }
+    ggml_backend_tensor_set(q, queries.data(), 0, ggml_nbytes(q));
     std::vector<float> keys(n * kv * d, 0.5f), values(n * kv * d);
     for (int j = 0; j < n; ++j) {
         for (int head = 0; head < kv; ++head) {
             for (int x = 0; x < d; ++x) {
-                values[(j * kv + head) * d + x] = (j == 128 ? -1.f : 1.f) * (head + 1) * (x % 8 + 1);
+                const int idx = (j * kv + head) * d + x;
+                keys[idx] = j == 128 ? -0.5f : 0.5f;
+                values[idx] = (j == 128 ? -1.f : 1.f) * (head + 1) * (x % 8 + 1);
+                if (raw && j == 64) {
+                    values[idx] *= 4;
+                } else if (raw && !live[j]) {
+                    keys[idx] = values[idx] = NAN;
+                }
             }
         }
     }
@@ -467,8 +485,14 @@ static void test_native_attention(ggml_backend_t device, ggml_flash_attn_mode mo
     for (int i = 0; i < m; ++i) {
         for (int head = 0; head < h; ++head) {
             for (int x = 0; x < d; ++x) {
-                const float expected = values[(i * 128 * kv + head / 2) * d + x];
-                GGML_ASSERT(std::abs(actual[(i * h + head) * d + x] - expected) < 1e-4f);
+                // Online softmax keeps an FP32 sum. The second tile contributes
+                // one unnormalized P, rounded to BF16 only for the BF16 PV.
+                const float p = std::exp(-2.f * d * 0.125f * 0.5f * 0.125f);
+                const float pv = mode == GGML_FLASH_ATTN_BF16 ? ggml_bf16_to_fp32(ggml_fp32_to_bf16(p)) : p;
+                const float factor = i == 0 ? 1.f : i == 1 ? -1.f : i == 2 ? (1 - pv) / (1 + p) : 0.f;
+                const float mag = values[(head / 2) * d + x] * (raw ? 2.f : 1.f);
+                const float error = std::abs(actual[(i * h + head) * d + x] - factor * mag);
+                GGML_ASSERT(error < 1e-4f);
             }
         }
     }
@@ -825,6 +849,9 @@ static void test_lm_head(ggml_backend_t device, ggml_backend_t cpu, int rows, in
         std::printf("LM_HEAD_CE tokens=%d cpu_loss=%.15g ame_loss=%.15g max_nll_delta=%.12g max_target_delta=%.12g top_changed=%d\n",
                     rows,cpu_nll/rows,ame_nll/rows,peak_nll,peak_target,changed);
         std::fflush(stdout);
+        // Fixed LLM-17 fixture. Bound CE by twice the logit error
+        // (target and logsumexp each have Lipschitz constant one).
+        GGML_ASSERT(changed == 0 && peak_nll <= 2e-4 && std::abs(cpu_nll - ame_nll) <= rows * 2e-4);
     }
     if (fixture) {
         // Both paths consume the same BF16 values. Allow FP32 reduction-order differences.
@@ -888,6 +915,7 @@ int main() {
     }
     test_native_attention(device.get(), GGML_FLASH_ATTN_BF16);
     test_native_attention(device.get(), GGML_FLASH_ATTN_BINARY_KV);
+    test_native_attention(device.get(), GGML_FLASH_ATTN_BINARY_RAW);
     test_attention(device.get(), 4);
     test_attention(device.get(), 64);
     test_attention(device.get(), 256);

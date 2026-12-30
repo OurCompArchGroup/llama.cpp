@@ -1512,7 +1512,7 @@ int llama_context::decode(const llama_batch & batch_inp) {
     // An explicit mask allows callers such as BitVLA to request only selected
     // hidden states and avoid evaluating the language head for every token.
     const bool output_all   = cparams.embeddings &&
-        (model.arch != LLM_ARCH_BITNET_25 || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE || batch_inp.logits == nullptr);
+        (!hparams.bitvla || cparams.pooling_type != LLAMA_POOLING_TYPE_NONE || batch_inp.logits == nullptr);
     const bool has_samplers = !sampling.samplers.empty();
 
     const uint32_t n_seq_max = cparams.kv_unified ? LLAMA_MAX_SEQ : cparams.n_seq_max;

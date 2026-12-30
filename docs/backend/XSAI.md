@@ -81,6 +81,53 @@ On a host build these native attention modes fall back to CPU. Verify
 `XSAI_BIT` and `XSAI_FA` records with `GGML_XSAI_BIT_TRACE=1` on the target.
 Run `test-xsai` with `GGML_XSAI_REQUIRE_BITMTE=1` to require native support.
 
+### Compatibility and controls
+
+Use the installed packed API version 1. Rebuild static consumers with the
+same headers and library. The XSAI fork uses little-endian GGUF tensor IDs
+36 (I2_S) and 40 (I1_S), distinct from file types 40 and 41 respectively.
+External tools may interpret these IDs differently. Round each row up to
+32 bytes per 128 ternary weights or 64 bytes per 512 binary weights. Append
+one 32-byte suffix with eight copies of the FP32 scale to the entire tensor,
+including all planes. The encoders expect already fake-quantized values
+with a single finite magnitude. Binary zero maps to the positive sign.
+Partial row views or a reshape that changes K return null.
+
+Ordinary standalone BitNet conversion keeps its original projection policy.
+Set `BITVLA_QUANT` for a standalone BitVLA checkpoint or a legacy text file
+without recipe metadata. The action CLI reads `bitvla.llm_attention`,
+`bitvla.proprio_token_id` and `bitvla.stop_token_id`. Older exports retain
+the axis-presence heuristic for the mask and IDs 128011 and 128001.
+`BITVLA_LLM_ATTENTION=causal|bidirectional` overrides the stored mask.
+
+Sequence-axis V requires one sequence per token and one history per
+unified batch. Remove a tail to roll back. Position shift and division
+are unavailable for v2. BitVLA states carry a format tag. Start a fresh
+cache for old snapshots or a change of recipe, V axis, FA or KV route.
+Disabling KQV offload also disables native direct packing.
+
+The named 256 by 1152 patch projection with padded K=608 defaults to
+192-element K splits on RISC-V. `BITVLA_PATCH_ACCUM=unsplit` is a
+numerical control. BF16 FA for v2 is experimental and missed the fixed
+LLM validation loss limit. Keep the default binary mode for v2.
+`BITVLA_LM_HEAD=ame` requests tiled BF16 logits when eligible. The CPU
+path remains the default and handles allocation or execution failures.
+
+For diagnostics, `BITVLA_VIT_MAX_LAYER` accepts a positive integer up to
+the model depth. `BITVLA_STOP_AFTER_VISION=1` prints `BITVLA_VISION_ONLY`
+and produces no actions. The default is 0. `BITVLA_DUMP_VIT=1` with
+`BITVLA_DUMP_DIR` records contiguous FP32 vision tensors only for BitVLA.
+`GGML_SCHED_TRACE=1` synchronizes graph splits and changes timings.
+Unset it or use 0 for normal runs.
+
+Build `test-packed-weights` for CPU checks. For cache tests build
+`test-bitvla-state` and run it with a v2 sequence-axis text GGUF and
+`BITVLA_KV_PACK=direct`. On RISC-V use `GGML_XSAI_REQUIRE_BITMTE=1`
+with `test-xsai` to enforce native FA coverage. Set `BITVLA_TEST_LM_HEAD`
+to `pool-pressure`, `pool-exhausted` or `row-tail` for focused tests.
+The pool tests need an otherwise idle allocator and an explicit
+`XSAI_ALLOC_MODE=anon` or `clab`.
+
 ### Small-M BF16 projections
 
 On RISC-V, set `BITVLA_SMALL_M_BF16=ame` to request single-threaded AME for

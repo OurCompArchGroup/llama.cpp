@@ -659,9 +659,8 @@ static void ggml_compute_forward_add_q_f32(
 
     const ggml_type type = src0->type;
     const ggml_type dtype = dst->type;
-    ggml_to_float_t const dequantize_row_q = ggml_is_i_s(type) ? NULL : ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
     ggml_from_float_t const quantize_row_q = ggml_get_type_traits_cpu(dtype)->from_float;
-    const float i_s_scale = ggml_is_i_s(type) ? ggml_i_s_scale(src0) : 0.0f;
 
     // we don't support permuted src0 or src1
     GGML_ASSERT(nb00 == ggml_type_size(type));
@@ -706,11 +705,7 @@ static void ggml_compute_forward_add_q_f32(
         assert(ne00 % 32 == 0);
 
         // unquantize row from src0 to temp buffer
-        if (ggml_is_i_s(type)) {
-            ggml_dequantize_row_i_s(type, (const uint8_t *) src0_row, wdata, ne00, i_s_scale);
-        } else {
-            dequantize_row_q(src0_row, wdata, ne00);
-        }
+        dequantize_row_q(src0_row, wdata, ne00);
         // add src1
         ggml_vec_acc_f32(ne00, wdata, src1_row);
         // quantize row to dst
@@ -1007,9 +1002,8 @@ static void ggml_compute_forward_add1_q_f32(
     GGML_TENSOR_UNARY_OP_LOCALS
 
     const ggml_type type = src0->type;
-    ggml_to_float_t const dequantize_row_q = ggml_is_i_s(type) ? NULL : ggml_get_type_traits(type)->to_float;
+    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
     ggml_from_float_t const quantize_row_q = ggml_get_type_traits_cpu(type)->from_float;
-    const float i_s_scale = ggml_is_i_s(type) ? ggml_i_s_scale(src0) : 0.0f;
 
     // we don't support permuted src0
     GGML_ASSERT(nb00 == ggml_type_size(type));
@@ -1044,11 +1038,7 @@ static void ggml_compute_forward_add1_q_f32(
         assert(ne0 % 32 == 0);
 
         // unquantize row from src0 to temp buffer
-        if (ggml_is_i_s(type)) {
-            ggml_dequantize_row_i_s(type, (const uint8_t *) src0_row, wdata, ne0, i_s_scale);
-        } else {
-            dequantize_row_q(src0_row, wdata, ne0);
-        }
+        dequantize_row_q(src0_row, wdata, ne0);
         // add src1
         ggml_vec_acc1_f32(ne0, wdata, v);
         // quantize row to dst
@@ -4257,8 +4247,7 @@ static void ggml_compute_forward_out_prod_q_f32(
     const int nth = params->nth;
 
     const ggml_type type = src0->type;
-    ggml_to_float_t const dequantize_row_q = ggml_is_i_s(type) ? NULL : ggml_get_type_traits(type)->to_float;
-    const float i_s_scale = ggml_is_i_s(type) ? ggml_i_s_scale(src0) : 0.0f;
+    ggml_to_float_t const dequantize_row_q = ggml_get_type_traits(type)->to_float;
 
     GGML_ASSERT(ne02 == ne12);
     GGML_ASSERT(ne03 == ne13);
@@ -4328,11 +4317,7 @@ static void ggml_compute_forward_out_prod_q_f32(
             float * s1 = (float *) ((char *) src1->data + (i1*nb10 + i11*nb11 + i12*nb12 + i13*nb13));
             float * d  = (float *) ((char *)  dst->data + (          i1*nb1 + i2*nb2 + i3*nb3));
 
-            if (ggml_is_i_s(type)) {
-                ggml_dequantize_row_i_s(type, (const uint8_t *) s0, wdata, ne0, i_s_scale);
-            } else {
-                dequantize_row_q(s0, wdata, ne0);
-            }
+            dequantize_row_q(s0, wdata, ne0);
             ggml_vec_mad_f32(ne0, d, wdata, *s1);
         }
     }

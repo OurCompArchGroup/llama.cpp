@@ -44,6 +44,10 @@ BITVLA_WEIGHT_CONTAINER = os.environ.get("BITVLA_WEIGHT_CONTAINER", "").strip().
 def bitvla_v_quant_axis(branch: str) -> str:
     if BITVLA_QUANT_VERSION not in ("v1", "v2"):
         raise ValueError("BITVLA_QUANT must be v1 or v2")
+    if BITVLA_WEIGHT_CONTAINER not in ("", "I2_S", "I1_S") or (
+        BITVLA_WEIGHT_CONTAINER == "I1_S" and BITVLA_QUANT_VERSION != "v2"
+    ):
+        raise ValueError("BITVLA_WEIGHT_CONTAINER must be I2_S or (v2 only) I1_S")
     axis = "sequence" if BITVLA_QUANT_VERSION == "v2" else "head_dim"
     for key in ("BITVLA_V_QUANT_AXIS", f"BITVLA_{branch.upper()}_V_QUANT_AXIS"):
         value = os.environ.get(key)
@@ -3530,7 +3534,15 @@ class BitnetModel(TextModel):
 class Bitnet25Model(BitnetModel):
     model_arch = gguf.MODEL_ARCH.BITNET_25
 
+    @property
+    def is_bitvla(self) -> bool:
+        return bool(os.environ.get("BITVLA_QUANT")) or (
+            "text_config" in self.hparams and "vision_config" in self.hparams
+        )
+
     def weight_quant(self, weight: Tensor) -> Tensor:
+        if not self.is_bitvla:
+            return super().weight_quant(weight)
         # Keep the fake-quant result in float32 so the GGUF packer and the
         # PyTorch reference (--dtype float32) derive the same global scale.
         weight = weight.float()
@@ -3546,7 +3558,8 @@ class Bitnet25Model(BitnetModel):
         return (weight * iscale).round().clamp(-1, 1) / iscale
 
     def tensor_force_quant(self, name: str, new_name: str, bid: int | None, n_dims: int) -> gguf.GGMLQuantizationType | bool:
-        del name
+        if not self.is_bitvla:
+            return super().tensor_force_quant(name, new_name, bid, n_dims)
         # v2 binary W1 weights normally get the dedicated 1-bit container so
         # the AME I1PACK8 path can consume them without an I2_S repack.  For
         # alignment experiments BITVLA_WEIGHT_CONTAINER=I2_S forces the same
@@ -3575,8 +3588,19 @@ class Bitnet25Model(BitnetModel):
 
     def set_gguf_parameters(self):
         TextModel.set_gguf_parameters(self)
-        self.gguf_writer.add_string("bitvla.quant_version", BITVLA_QUANT_VERSION)
-        self.gguf_writer.add_string("bitvla.llm_v_quant_axis", bitvla_v_quant_axis("llm"))
+        if self.is_bitvla:
+            self.gguf_writer.add_string("bitvla.quant_version", BITVLA_QUANT_VERSION)
+            self.gguf_writer.add_string("bitvla.llm_v_quant_axis", bitvla_v_quant_axis("llm"))
+            attention = os.environ.get("BITVLA_LLM_ATTENTION", "causal")
+            if attention not in ("causal", "bidirectional"):
+                raise ValueError("BITVLA_LLM_ATTENTION must be causal or bidirectional")
+            self.gguf_writer.add_string("bitvla.llm_attention", attention)
+            if "vision_config" in self.hparams:
+                for key, fallback in (("stop_token_id", 128001), ("proprio_token_id", 128011)):
+                    token = self.hparams.get(key, fallback)
+                    if type(token) is not int or not 0 <= token < self.hparams["vocab_size"]:
+                        raise ValueError(f"invalid BitVLA {key}: {token}")
+                    self.gguf_writer.add_uint32(f"bitvla.{key}", token)
         self.gguf_writer.add_vocab_size(self.hparams["vocab_size"])
         head_dim = self.hparams.get(
             "head_dim",
