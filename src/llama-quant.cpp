@@ -122,7 +122,8 @@ static void llama_tensor_dequantize_impl(
     if (tensor->type == GGML_TYPE_I2_S || tensor->type == GGML_TYPE_I1_S) {
         const uint8_t * data = (const uint8_t *) tensor->data;
         const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
-        const float * scale = (const float *) (data + row_bytes * (size_t) ggml_nrows(tensor));
+        float scale;
+        memcpy(&scale, data + row_bytes * (size_t) ggml_nrows(tensor), sizeof(scale));
         const int64_t row_elems = tensor->ne[0];
         const int64_t nrows = ggml_nrows(tensor);
         GGML_ASSERT(nelements == (size_t) row_elems * nrows);
@@ -130,11 +131,11 @@ static void llama_tensor_dequantize_impl(
             if (tensor->type == GGML_TYPE_I1_S) {
                 dequantize_row_i1_s(data + (size_t) row * row_bytes,
                                     f32_output + row * row_elems,
-                                    row_elems, scale[0]);
+                                    row_elems, scale);
             } else {
                 dequantize_row_i2_s(data + (size_t) row * row_bytes,
                                     f32_output + row * row_elems,
-                                    row_elems, scale[0]);
+                                    row_elems, scale);
             }
         }
         return;

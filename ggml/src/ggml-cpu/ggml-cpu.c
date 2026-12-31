@@ -214,12 +214,12 @@ static void ggml_cpu_dot_f32(int n, float * s, size_t bs, const void * x, size_t
 
 static void ggml_cpu_dot_f16(int n, float * s, size_t bs, const void * x, size_t bx,
                               const void * y, size_t by, int nrc) {
-    ggml_vec_dot_f16(n, s, bs, (ggml_fp16_t *) x, bx, (ggml_fp16_t *) y, by, nrc);
+    ggml_vec_dot_f16(n, s, bs, x, bx, y, by, nrc);
 }
 
 static void ggml_cpu_dot_bf16(int n, float * s, size_t bs, const void * x, size_t bx,
                               const void * y, size_t by, int nrc) {
-    ggml_vec_dot_bf16(n, s, bs, (ggml_bf16_t *) x, bx, (ggml_bf16_t *) y, by, nrc);
+    ggml_vec_dot_bf16(n, s, bs, x, bx, y, by, nrc);
 }
 
 static void ggml_cpu_from_float_fp16(const float * x, void * y, int64_t n) {
@@ -1215,9 +1215,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
     const size_t row_size = ggml_row_size(vec_dot_type, ne10);
     const bool is_bitvla_weight = type == GGML_TYPE_I2_S || type == GGML_TYPE_I1_S;
     GGML_ASSERT(!is_bitvla_weight || (src1->type == GGML_TYPE_F32 && ne00 <= INT32_MAX / 128));
-    const float * global_scale = is_bitvla_weight
-        ? (const float *) ((const uint8_t *) src0->data + ggml_row_size(type, ne00) * ggml_nrows(src0))
-        : NULL;
+    const float global_scale = is_bitvla_weight ? ggml_cpu_packed_scale(src0) : 0.0f;
     const float * act_scales = is_bitvla_weight && src1->type != vec_dot_type ? (const float *) ((const char *) params->wdata + GGML_PAD(ne13*row_size*ne11*ne12, sizeof(float))) : NULL;
 
     assert(ne12 % ne02 == 0);
@@ -1270,7 +1268,7 @@ static void ggml_compute_forward_mul_mat_one_chunk(
                         vec_dot(ne00, &tmp[ir0 - iir0], 0,
                                 src0_row + ir0 * nb01, nb01,
                                 src1_col, 0, 1);
-                        tmp[ir0 - iir0] = tmp[ir0 - iir0] * (1.0f / act_scales[i2_idx]) * (*global_scale);
+                        tmp[ir0 - iir0] = tmp[ir0 - iir0] * (1.0f / act_scales[i2_idx]) * global_scale;
                     } else {
                         vec_dot(ne00, &tmp[ir0 - iir0], (num_rows_per_vec_dot > 1 ? 16 : 0), src0_row + ir0 * nb01, (num_rows_per_vec_dot > 1 ? nb01 : 0), src1_col, (num_rows_per_vec_dot > 1 ? src1_col_stride : 0), num_rows_per_vec_dot);
                     }
@@ -1356,7 +1354,7 @@ UseGgmlGemm1:;
         const size_t nbw3 = nbw2*ne12;
 
         const size_t i2_rows = (size_t) ne11 * ne12 * ne13;
-        assert(params->wsize >= (is_bitvla_weight ? GGML_PAD(ne13*nbw3, sizeof(float)) + i2_rows * sizeof(float) : ne13*nbw3));
+        GGML_ASSERT(params->wsize >= (is_bitvla_weight ? GGML_PAD(ne13*nbw3, sizeof(float)) + i2_rows * sizeof(float) : ne13*nbw3));
         GGML_ASSERT(src1->type == GGML_TYPE_F32);
 
         float   * act_scales = is_bitvla_weight ? (float   *) (wdata + GGML_PAD(ne13*nbw3, sizeof(float))) : NULL;

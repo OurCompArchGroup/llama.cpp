@@ -42,6 +42,13 @@ static void test_contract(ggml_backend_t cpu, ggml_type type) {
     values[1] = -1.f;
     values[15] = 1.f;
     GGML_ASSERT(ggml_quantize_chunk(type, values, w->data, 0, 4, 4, nullptr) == ggml_nbytes(w));
+    // The public encoder accepts a byte buffer. Exercise an unaligned
+    // payload and suffix, including dequantization from that storage.
+    std::vector<uint8_t> bytes(ggml_nbytes(w) + 2, 0xac);
+    GGML_ASSERT(ggml_quantize_chunk(type, values, bytes.data() + 1, 0, 4, 4, nullptr) == ggml_nbytes(w));
+    GGML_ASSERT(bytes.front() == 0xac && bytes.back() == 0xac);
+    GGML_ASSERT(std::memcmp(w->data, bytes.data() + 1, ggml_nbytes(w)) == 0);
+    w->data = bytes.data() + 1;
     auto * decoded = ggml_cast(ctx, w, GGML_TYPE_F32);
     GGML_ASSERT(compute(ctx, decoded) == GGML_STATUS_SUCCESS);
     auto * data = (float *) decoded->data;
@@ -57,6 +64,9 @@ static void test_contract(ggml_backend_t cpu, ggml_type type) {
         auto * v = ggml_view_2d(ctx, a, 512, 1, a->nb[1], i * a->nb[1]);
         GGML_ASSERT(v == nullptr);
     }
+    GGML_ASSERT(ggml_view_2d(ctx, a, 512, 3, a->nb[1] * 2, 0) == nullptr);
+    GGML_ASSERT(ggml_view_3d(ctx, a, 512, 1, 3, a->nb[1], a->nb[1] * 2, 0) == nullptr);
+    GGML_ASSERT(ggml_view_3d(ctx, a, 512, 1, 3, a->nb[1], a->nb[1], 0));
     GGML_ASSERT(ggml_reshape_2d(ctx, a, 768, 2) == nullptr);
     reject(ggml_set_rows(ctx, a, row, ids));
     reject(ggml_set_rows(ctx, a, row, ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1)));

@@ -744,7 +744,7 @@ static bool try_lm_head_ame(ggml_tensor * op) {
         }
         for (int64_t row = 0; row < m; row += mc) {
             part = stamp();
-            if (!(gemm.run(lhs(row), rhs, product) == xsai::Status::success)) {
+            if (gemm.run(lhs(row), rhs, product) != xsai::Status::success) {
                 return false;
             }
             gemm_us += stamp() - part;

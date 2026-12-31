@@ -3553,16 +3553,31 @@ struct ggml_tensor * ggml_cont_4d(
 
 // Row padding and the shared scale suffix cannot be represented by a
 // row slice or by a reshape that changes the logical row width.
-static bool ggml_can_view_rows(const struct ggml_tensor * a, int64_t width, int64_t rows, size_t offset) {
-    return (a->type != GGML_TYPE_I1_S && a->type != GGML_TYPE_I2_S) ||
-           (width == a->ne[0] && rows == ggml_nrows(a) && offset == 0);
+static bool ggml_can_view_rows(const struct ggml_tensor * a, int dims, const int64_t * ne,
+                               const size_t * strides, size_t offset) {
+    if (a->type != GGML_TYPE_I1_S && a->type != GGML_TYPE_I2_S) {
+        return true;
+    }
+    if (offset || ne[0] != a->ne[0] || !ggml_is_contiguous(a)) {
+        return false;
+    }
+    int64_t rows = ggml_nrows(a);
+    size_t stride = ggml_row_size(a->type, ne[0]);
+    for (int i = 1; i < dims; ++i) {
+        if (ne[i] <= 0 || rows % ne[i] || (strides && ne[i] > 1 && strides[i - 1] != stride)) {
+            return false;
+        }
+        rows /= ne[i];
+        stride *= ne[i];
+    }
+    return rows == 1;
 }
 
 struct ggml_tensor * ggml_reshape(
         struct ggml_context * ctx,
         struct ggml_tensor * a,
         struct ggml_tensor * b) {
-    if (!ggml_can_view_rows(a, b->ne[0], ggml_nrows(a), 0)) {
+    if (!ggml_can_view_rows(a, GGML_MAX_DIMS, b->ne, NULL, 0)) {
         return NULL;
     }
     GGML_ASSERT(ggml_is_contiguous(a));
@@ -3586,7 +3601,7 @@ struct ggml_tensor * ggml_reshape_1d(
     GGML_ASSERT(ggml_nelements(a) == ne0);
 
     const int64_t ne[1] = { ne0 };
-    if (!ggml_can_view_rows(a, ne0, ggml_nrows(a), 0)) {
+    if (!ggml_can_view_rows(a, 1, ne, NULL, 0)) {
         return NULL;
     }
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 1, ne, a, 0);
@@ -3607,7 +3622,7 @@ struct ggml_tensor * ggml_reshape_2d(
     GGML_ASSERT(ggml_nelements(a) == ne0*ne1);
 
     const int64_t ne[2] = { ne0, ne1 };
-    if (!ggml_can_view_rows(a, ne0, ggml_nrows(a), 0)) {
+    if (!ggml_can_view_rows(a, 2, ne, NULL, 0)) {
         return NULL;
     }
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 2, ne, a, 0);
@@ -3629,7 +3644,7 @@ struct ggml_tensor * ggml_reshape_3d(
     GGML_ASSERT(ggml_nelements(a) == ne0*ne1*ne2);
 
     const int64_t ne[3] = { ne0, ne1, ne2 };
-    if (!ggml_can_view_rows(a, ne0, ggml_nrows(a), 0)) {
+    if (!ggml_can_view_rows(a, 3, ne, NULL, 0)) {
         return NULL;
     }
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 3, ne, a, 0);
@@ -3652,7 +3667,7 @@ struct ggml_tensor * ggml_reshape_4d(
     GGML_ASSERT(ggml_nelements(a) == ne0*ne1*ne2*ne3);
 
     const int64_t ne[4] = { ne0, ne1, ne2, ne3 };
-    if (!ggml_can_view_rows(a, ne0, ggml_nrows(a), 0)) {
+    if (!ggml_can_view_rows(a, 4, ne, NULL, 0)) {
         return NULL;
     }
     struct ggml_tensor * result = ggml_new_tensor_impl(ctx, a->type, 4, ne, a, 0);
@@ -3688,7 +3703,7 @@ struct ggml_tensor * ggml_view_1d(
         struct ggml_tensor  * a,
         int64_t               ne0,
         size_t                offset) {
-    if (!ggml_can_view_rows(a, ne0, 1, offset)) {
+    if (!ggml_can_view_rows(a, 1, &ne0, NULL, offset)) {
         return NULL;
     }
     struct ggml_tensor * result = ggml_view_impl(ctx, a, 1, &ne0, offset);
@@ -3707,7 +3722,8 @@ struct ggml_tensor * ggml_view_2d(
         size_t                offset) {
     const int64_t ne[2] = { ne0, ne1 };
 
-    if (!ggml_can_view_rows(a, ne0, ne1, offset)) {
+    const size_t strides[] = { nb1 };
+    if (!ggml_can_view_rows(a, 2, ne, strides, offset)) {
         return NULL;
     }
     struct ggml_tensor * result = ggml_view_impl(ctx, a, 2, ne, offset);
@@ -3732,7 +3748,8 @@ struct ggml_tensor * ggml_view_3d(
         size_t                offset) {
     const int64_t ne[3] = { ne0, ne1, ne2 };
 
-    if (!ggml_can_view_rows(a, ne0, ne1*ne2, offset)) {
+    const size_t strides[] = { nb1, nb2 };
+    if (!ggml_can_view_rows(a, 3, ne, strides, offset)) {
         return NULL;
     }
     struct ggml_tensor * result = ggml_view_impl(ctx, a, 3, ne, offset);
@@ -3759,7 +3776,8 @@ struct ggml_tensor * ggml_view_4d(
         size_t                offset) {
     const int64_t ne[4] = { ne0, ne1, ne2, ne3 };
 
-    if (!ggml_can_view_rows(a, ne0, ne1*ne2*ne3, offset)) {
+    const size_t strides[] = { nb1, nb2, nb3 };
+    if (!ggml_can_view_rows(a, 4, ne, strides, offset)) {
         return NULL;
     }
     struct ggml_tensor * result = ggml_view_impl(ctx, a, 4, ne, offset);
@@ -7627,6 +7645,7 @@ size_t ggml_quantize_chunk(
     // determine it, and independently written suffixes would overlap.
     if (type == GGML_TYPE_I2_S || type == GGML_TYPE_I1_S) {
         if (start != 0 || nrows <= 0 || n_per_row <= 0 || nrows > INT64_MAX / n_per_row ||
+                (uint64_t) nrows > (SIZE_MAX / sizeof(float)) / (uint64_t) n_per_row ||
                 (uint64_t) nrows > (SIZE_MAX - 32) / ggml_row_size(type, n_per_row)) {
             return 0;
         }

@@ -2319,10 +2319,9 @@ size_t quantize_i2_s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
         }
     }
 
-    float * scale_ptr = (float *) (out + (size_t) nrow * row_size);
-    scale_ptr[0] = scale;
-    for (int i = 1; i < 8; ++i) {
-        scale_ptr[i] = scale;
+    uint8_t * suffix = out + (size_t) nrow * row_size;
+    for (int i = 0; i < 8; ++i) {
+        memcpy(suffix + i * sizeof(scale), &scale, sizeof(scale));
     }
 
     return (size_t) nrow * row_size + 32;
@@ -2395,10 +2394,9 @@ size_t quantize_i1_s(const float * GGML_RESTRICT src, void * GGML_RESTRICT dst, 
         }
     }
 
-    float * scale_ptr = (float *) (out + (size_t) nrow * row_size);
-    scale_ptr[0] = scale;
-    for (int i = 1; i < 8; ++i) {
-        scale_ptr[i] = scale;
+    uint8_t * suffix = out + (size_t) nrow * row_size;
+    for (int i = 0; i < 8; ++i) {
+        memcpy(suffix + i * sizeof(scale), &scale, sizeof(scale));
     }
 
     return (size_t) nrow * row_size + 32;

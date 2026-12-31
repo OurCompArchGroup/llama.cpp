@@ -20,12 +20,6 @@ static inline bool ggml_is_i_s(enum ggml_type type) {
     return type == GGML_TYPE_I2_S || type == GGML_TYPE_I1_S;
 }
 
-static inline float ggml_i_s_scale(const ggml_tensor * tensor) {
-    const uint8_t * base = (const uint8_t *) tensor->data;
-    const size_t packed_bytes_total = ggml_row_size(tensor->type, tensor->ne[0]) * ggml_nrows(tensor);
-    return *(const float *) (base + packed_bytes_total);
-}
-
 static inline void ggml_dequantize_row_i_s(enum ggml_type type, const uint8_t * x, float * y, int64_t k, float scale) {
     if (type == GGML_TYPE_I1_S) {
         dequantize_row_i1_s(x, y, k, scale);
@@ -517,7 +511,7 @@ static void ggml_compute_forward_dup_from_q(
 
     const ggml_type type = src0->type;
     ggml_to_float_t const dequantize_row_q = ggml_is_i_s(type) ? NULL : ggml_get_type_traits(type)->to_float;
-    const float i_s_scale = ggml_is_i_s(type) ? ggml_i_s_scale(src0) : 0.0f;
+    const float i_s_scale = ggml_is_i_s(type) ? ggml_cpu_packed_scale(src0) : 0.0f;
     const int ith = params->ith;
     const int nth = params->nth;
 
@@ -4719,9 +4713,7 @@ static void ggml_compute_forward_get_rows_i2_s(
     const int ir0 = dr*ith;
     const int ir1 = MIN(ir0 + dr, nr);
 
-    const uint8_t * base = (const uint8_t *) src0->data;
-    const size_t packed_bytes_total = ggml_row_size(src0->type, src0->ne[0]) * ggml_nrows(src0);
-    const float scale = *(const float *) (base + packed_bytes_total);
+    const float scale = ggml_cpu_packed_scale(src0);
 
     for (int64_t i = ir0; i < ir1; ++i) {
         const int64_t i12 = i/(ne11*ne10);

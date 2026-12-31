@@ -1559,7 +1559,7 @@ extern "C" {
     // return view(a), b specifies the new shape
     // TODO: when we start computing gradient, make a copy instead of view
     // I1_S/I2_S views and reshapes return NULL for partial tensors or a
-    // changed row width. Row padding and the scale suffix must stay intact.
+    // changed row width or row stride. The scale suffix must stay intact.
     GGML_API struct ggml_tensor * ggml_reshape(
             struct ggml_context * ctx,
             struct ggml_tensor  * a,

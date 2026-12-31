@@ -17,6 +17,14 @@ extern "C" {
 
 bool ggml_cpu_supports_packed_op(const struct ggml_tensor * op);
 
+// A packed tensor may start on a byte boundary.
+static inline float ggml_cpu_packed_scale(const struct ggml_tensor * t) {
+    const size_t payload = ggml_row_size(t->type, t->ne[0]) * ggml_nrows(t);
+    float scale;
+    memcpy(&scale, (const uint8_t *) t->data + payload, sizeof(scale));
+    return scale;
+}
+
 struct ggml_compute_params {
     // ith = thread index, nth = number of threads
     int ith, nth;
