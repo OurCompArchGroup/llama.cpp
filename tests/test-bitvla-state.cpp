@@ -64,6 +64,26 @@ int main(int argc, char ** argv) {
     const auto expected = step();
     GGML_ASSERT(llama_memory_seq_rm(mem, 0, 2, -1));
     GGML_ASSERT(step() == expected);
+
+    // A copied prefix is valid when each decode uses just one sequence.
+    // Insert another branch between the prefix and the original next token.
+    GGML_ASSERT(llama_memory_seq_rm(mem, 0, 2, -1));
+    llama_memory_seq_cp(mem, 0, 1, 0, -1);
+    GGML_ASSERT(llama_memory_seq_pos_max(mem, 1) == 1);
+    b.seq_id[0][0] = 1;
+    b.token[0] = 3;
+    const auto other = step();
+    GGML_ASSERT(other != expected);
+    b.seq_id[0][0] = 0;
+    b.token[0] = 1;
+    GGML_ASSERT(step() == expected);
+    GGML_ASSERT(llama_memory_seq_rm(mem, 1, 2, -1));
+    b.seq_id[0][0] = 1;
+    b.token[0] = 3;
+    GGML_ASSERT(step() == other);
+    b.seq_id[0][0] = 0;
+    b.token[0] = 1;
+
     llama_memory_clear(mem, true);
     // A legacy snapshot begins with the number of streams (one here).
     uint32_t streams = 1;
