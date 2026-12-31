@@ -670,11 +670,16 @@ static void test_bit_product(ggml_backend_t device, ggml_backend_t cpu, ggml_typ
     auto * graph = ggml_new_graph(ctx.get());
     auto * control = ggml_new_graph(host.get());
     std::vector<ggml_tensor *> products, expected;
-    for (int bits : {4, 4, 8, 0}) {
+    for (int bits : {4, 4, 8, 8, 0}) {
         auto * result = ggml_mul_mat(ctx.get(), weight, input);
         auto * answer = ggml_mul_mat(host.get(), reference, plain);
         ggml_mul_mat_set_act_bits(result, bits);
         ggml_mul_mat_set_act_bits(answer, bits);
+        // Adjacent A8 products share an input but use different scale arithmetic.
+        if (products.size() == 3) {
+            ggml_mul_mat_set_a8_reciprocal(result);
+            ggml_mul_mat_set_a8_reciprocal(answer);
+        }
 #ifdef __riscv
         if (products.empty() && !ggml_backend_supports_op(device, result) &&
             !std::getenv("GGML_XSAI_REQUIRE_BITMTE")) {
@@ -691,6 +696,10 @@ static void test_bit_product(ggml_backend_t device, ggml_backend_t cpu, ggml_typ
     ggml_backend_buffer_ptr work(ggml_backend_alloc_ctx_tensors(ctx.get(), device));
     GGML_ASSERT(work);
     ggml_tensor invalid = *products.front();
+    invalid.op_params[3] = 1; // A4 does not allow reciprocal A8 scaling.
+    GGML_ASSERT(!ggml_backend_supports_op(device, &invalid));
+    GGML_ASSERT(!ggml_backend_supports_op(cpu, &invalid));
+    invalid = *products.front();
     invalid.op_params[1] = 3;
     GGML_ASSERT(!ggml_backend_supports_op(device, &invalid));
     invalid = *products.front();
@@ -706,7 +715,7 @@ static void test_bit_product(ggml_backend_t device, ggml_backend_t cpu, ggml_typ
     GGML_ASSERT(!ggml_backend_supports_op(device, &invalid));
 
     std::vector<float> actual(n * m);
-    for (int pass = 0; pass < 3; ++pass) {
+    for (int pass = 0; pass < 4; ++pass) {
         if (pass == 0) {
             ggml_backend_tensor_set(weight, reference->data, 0, ggml_nbytes(weight));
         } else if (pass == 2) {
@@ -723,10 +732,19 @@ static void test_bit_product(ggml_backend_t device, ggml_backend_t cpu, ggml_typ
             // An actual BitNet A8 tie. The FP32 product is exactly -63.5.
             data[1] = -0.04954286f;
             data[2] = 0.09908572f;
+        } else if (pass == 3) {
+            auto * data = static_cast<float *>(plain->data);
+            std::fill_n(data, k, 0.f);
+            data[2] = .6765208244f;
+            data[3] = .8903433681f;
         }
         ggml_backend_tensor_set(input, plain->data, 0, ggml_nbytes(input));
         GGML_ASSERT(ggml_backend_graph_compute(cpu, control) == GGML_STATUS_SUCCESS);
         GGML_ASSERT(ggml_backend_graph_compute(device, graph) == GGML_STATUS_SUCCESS);
+        if (pass == 3) {
+            GGML_ASSERT(std::memcmp(expected[2]->data, expected[3]->data, ggml_nbytes(expected[2])) != 0);
+            GGML_ASSERT(std::memcmp(expected[2]->data, expected[4]->data, ggml_nbytes(expected[2])) == 0);
+        }
         for (size_t j = 0; j < products.size(); ++j) {
             ggml_backend_tensor_get(products[j], actual.data(), 0, ggml_nbytes(products[j]));
             for (int i = 0; i < m * n; ++i) {

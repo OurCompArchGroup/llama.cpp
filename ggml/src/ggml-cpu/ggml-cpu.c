@@ -1383,7 +1383,7 @@ UseGgmlGemm1:;
                         if (act_bits == 4) {
                             quantize_row_i8_s_a4(src1_row, dst_row, ne10, act_scales + i2_idx);
                         } else {
-                            quantize_row_i8_s(src1_row, dst_row, ne10, act_scales + i2_idx);
+                            quantize_row_i8_s(src1_row, dst_row, ne10, act_scales + i2_idx, dst->op_params[3] == 1);
                         }
                     }
                 }
@@ -2852,6 +2852,7 @@ bool ggml_cpu_supports_packed_op(const struct ggml_tensor * op) {
         case GGML_OP_MUL_MAT:
             return b && b->type == GGML_TYPE_F32 && b->nb[0] == sizeof(float) &&
                    !op->src[2] && a->ne[0] <= INT32_MAX / 128 &&
+                   (op->op_params[3] == 0 || (op->op_params[3] == 1 && op->op_params[1] == 8)) &&
                    (op->op_params[1] == 0 || op->op_params[1] == 4 || op->op_params[1] == 8);
         default:
             return false;

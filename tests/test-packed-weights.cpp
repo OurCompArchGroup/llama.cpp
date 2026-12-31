@@ -83,7 +83,7 @@ static void test_contract(ggml_backend_t cpu, ggml_type type) {
 
 static void test_projection() {
     auto * ctx = ggml_init({ 4 << 20, nullptr, false });
-    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 6);
+    auto * x = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 4, 9);
     const float values[] = {
         .5f, 2.5f, -.5f, 127,
         -.5f, -2.5f, .5f, -127,
@@ -91,6 +91,9 @@ static void test_projection() {
         std::nextafter(.5f, 1.f), std::nextafter(2.5f, 2.f), 0, 127,
         std::nextafter(-.5f, -1.f), std::nextafter(-2.5f, -2.f), 0, -127,
         1.e-9f, -2.e-9f, 0, 0,
+        .6765208244f, 0, 0, .8903433681f,
+        .3607852161f, 0, 0, .6995377541f,
+        -.1524464488f, 0, 0, .6793227196f,
     };
     const float weights[] = { 1, 1, 0, 0 };
     memcpy(x->data, values, sizeof(values));
@@ -101,6 +104,10 @@ static void test_projection() {
         GGML_ASSERT((y->src[1] == x) == (type == GGML_TYPE_I2_S));
         GGML_ASSERT(compute(ctx, y) == GGML_STATUS_SUCCESS);
         auto * out = (float *) y->data;
+        // FP32 reciprocal order at real vision boundaries, on both paths.
+        GGML_ASSERT(std::round(out[6] * 142.6415863f) == 96);
+        GGML_ASSERT(std::round(out[7] * 181.5484467f) == 65);
+        GGML_ASSERT(std::round(out[8] * 186.9508972f) == -28);
         GGML_ASSERT(out[3] == 3 && out[4] == -3 && out[5] == 0);
         GGML_ASSERT(out[0] == 2 && out[1] == -2 && out[2] == 0);
     }

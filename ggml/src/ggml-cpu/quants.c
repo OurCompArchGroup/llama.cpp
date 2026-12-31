@@ -104,7 +104,7 @@ void quantize_row_tq2_0(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, 
     quantize_row_tq2_0_ref(x, y, k);
 }
 
-void quantize_row_i8_s(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k, float * act_scale) {
+void quantize_row_i8_s(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, int64_t k, float * act_scale, bool reciprocal) {
     int8_t * dst = (int8_t *) y;
 
     double max = 1e-5;
@@ -112,7 +112,7 @@ void quantize_row_i8_s(const float * GGML_RESTRICT x, void * GGML_RESTRICT y, in
         max = MAX(max, fabs((double) x[i]));
     }
 
-    const float scale = (float) (127.0 / max);
+    const float scale = reciprocal ? (1.0f / (float) max) * 127.0f : (float) (127.0 / max);
     for (int64_t i = 0; i < k; ++i) {
         // Round the FP32 product. Adding a float bias can fuse into an FMA
         // and change half-way cases relative to the packed backend.

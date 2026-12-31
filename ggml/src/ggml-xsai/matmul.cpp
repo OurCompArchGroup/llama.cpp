@@ -91,6 +91,7 @@ bool supports_matmul(const ggml_tensor * op) {
                    t->nb[1] == ggml_row_size(t->type, t->ne[0]);
         };
         return xsai::BitGemm::supports(packed_backend) && !op->src[2] && (bits == 0 || bits == 4 || bits == 8) &&
+               (op->op_params[3] == 0 || (op->op_params[3] == 1 && bits == 8)) &&
                weight->ne[0] <= INT32_MAX / 128 && compact(weight) && compact(input) && compact(op) &&
                (!op->data || ((!weight->data || disjoint(op, weight)) && (!input->data || disjoint(op, input)))) &&
                (!weight->data || !input->data || disjoint(weight, input));
@@ -582,7 +583,9 @@ static bool bit_product(ggml_tensor * op, BitActivation & a) {
     if (!gemm.valid() || !std::isfinite(scale) || scale < 0) {
         return false;
     }
-    const bool reuse = a.source == x && a.data == x->data && a.m == m && a.k == k && a.ab == ab && a.wb == wb;
+    const auto mode = op->op_params[3] ? xsai::BitScale::reciprocal_f32 : xsai::BitScale::direct;
+    const bool reuse = a.source == x && a.data == x->data && a.m == m && a.k == k &&
+                       a.ab == ab && a.wb == wb && a.scale == mode;
     if (!reuse) {
         a = {};
     }
@@ -619,7 +622,7 @@ static bool bit_product(ggml_tensor * op, BitActivation & a) {
     const auto packed = stamp();
     const xsai::Buffer codes{a.codes.data(), a.codes.bytes()};
     if (!reuse) {
-        if (gemm.quantize(static_cast<const float *>(x->data), codes, a.rows.data()) != xsai::Status::success) {
+        if (gemm.quantize(static_cast<const float *>(x->data), codes, a.rows.data(), mode) != xsai::Status::success) {
             return false;
         }
         a.source = x;
@@ -628,6 +631,7 @@ static bool bit_product(ggml_tensor * op, BitActivation & a) {
         a.k = k;
         a.ab = ab;
         a.wb = wb;
+        a.scale = mode;
     }
     const auto quantized = stamp();
     const xsai::Buffer c{raw.data(), raw.bytes()};

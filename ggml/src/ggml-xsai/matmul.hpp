@@ -20,6 +20,7 @@ struct BitActivation {
     const void * data = nullptr;
     int64_t m = 0, k = 0;
     int ab = 0, wb = 0;
+    xsai::BitScale scale = xsai::BitScale::direct;
     xsai::memory::Allocation<uint8_t> codes;
     xsai::memory::Allocation<xsai::BitRow> rows;
 };

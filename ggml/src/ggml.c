@@ -3237,6 +3237,12 @@ void ggml_mul_mat_set_act_bits(
 
     GGML_ASSERT(bits == 0 || bits == 4 || bits == 8);
     ggml_set_op_params_i32(a, 1, bits);
+    ggml_set_op_params_i32(a, 3, 0);
+}
+
+void ggml_mul_mat_set_a8_reciprocal(struct ggml_tensor * a) {
+    ggml_mul_mat_set_act_bits(a, 8);
+    ggml_set_op_params_i32(a, 3, 1);
 }
 
 // ggml_mul_mat_id

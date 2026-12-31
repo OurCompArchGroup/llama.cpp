@@ -83,7 +83,7 @@ Run `test-xsai` with `GGML_XSAI_REQUIRE_BITMTE=1` to require native support.
 
 ### Compatibility and controls
 
-Use the installed packed API version 1. Rebuild static consumers with the
+Use the installed packed API version 2. Rebuild static consumers with the
 same headers and library. The XSAI fork uses little-endian GGUF tensor IDs
 36 (I2_S) and 40 (I1_S), distinct from file types 40 and 41 respectively.
 External tools may interpret these IDs differently. Round each row up to
@@ -92,6 +92,11 @@ one 32-byte suffix with eight copies of the FP32 scale to the entire tensor,
 including all planes. The encoders expect already fake-quantized values
 with a single finite magnitude. Binary zero maps to the positive sign.
 Partial row views or a reshape that changes K return null.
+
+Vision A8 projections use the FP32 reciprocal of the clamped row maximum
+times 127, matching eager ActQuant. Both the packed product and floating
+control round once to nearest even. Language projections and binary
+attention retain direct division. A4 uses absmean as before.
 
 Ordinary standalone BitNet conversion keeps its original projection policy.
 Set `BITVLA_QUANT` for a standalone BitVLA checkpoint or a legacy text file

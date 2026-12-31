@@ -1,6 +1,6 @@
 find_package(xsai-blas CONFIG REQUIRED)
-if (NOT XSAI_BLAS_PACKED_API EQUAL 1)
-    message(FATAL_ERROR "ggml-xsai requires xsai-blas packed API 1. Reinstall matching headers and archive.")
+if (NOT XSAI_BLAS_PACKED_API EQUAL 2)
+    message(FATAL_ERROR "ggml-xsai requires xsai-blas packed API 2. Reinstall matching headers and archive.")
 endif()
 if (CMAKE_SYSTEM_PROCESSOR MATCHES "riscv64" AND NOT XSAI_BLAS_NATIVE_BITMTE)
     message(STATUS "xsai-blas lacks native BitMTE. Packed projections will use the CPU backend.")

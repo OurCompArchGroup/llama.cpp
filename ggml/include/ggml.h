@@ -1421,6 +1421,10 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              bits);
 
+    // Select A8 using a rounded FP32 reciprocal before multiplication by 127.
+    // A subsequent set_act_bits call restores the default direct division.
+    GGML_API void ggml_mul_mat_set_a8_reciprocal(struct ggml_tensor * a);
+
     // indirect matrix multiplication
     GGML_API struct ggml_tensor * ggml_mul_mat_id(
             struct ggml_context * ctx,
