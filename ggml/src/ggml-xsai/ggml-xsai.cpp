@@ -18,8 +18,10 @@ namespace ggml::xsai_backend {
 
 #if defined(AM_XSAI) && defined(__riscv_vector)
 bool rotate_qk(ggml_tensor *, ggml_tensor *, ggml_tensor *);
+#ifdef GGML_XSAI_FUSED_Q8
 bool prepare_normalized(ggml_tensor *, ggml_tensor *, ActivationCache &, const float *);
 bool add_with_squares(ggml_tensor *, ggml_tensor *, ggml_tensor *, float *);
+#endif
 #endif
 
 static constexpr size_t alignment = 64;
@@ -238,6 +240,7 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             }
         }
 #endif
+#endif
 #if defined(AM_XSAI) && defined(__riscv_vector)
         if (op->op == GGML_OP_SET_ROWS && op->ne[0] == 1024 && op->ne[1] == 256) {
             const bool value = op->src[0]->type == GGML_TYPE_F32;
@@ -249,7 +252,7 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
                 return GGML_STATUS_FAILED;
             }
 #if AM_DENSE
-            if (!check_cache(op, value)) {
+            if (op->type == GGML_TYPE_BF16 && !check_cache(op, value)) {
                 return GGML_STATUS_FAILED;
             }
 #endif
@@ -263,6 +266,7 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             continue;
         }
 #endif
+#ifdef GGML_XSAI_FUSED_Q8
         if (scaled_prefill(op)) {
 #ifdef GGML_XSAI_PROJECTIONS
             if (channel_projection(op)) {
@@ -316,7 +320,8 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
 #endif
 #if defined(AM_XSAI) && defined(__riscv_vector)
         if (op->op == GGML_OP_RMS_NORM && index + 2 < graph->n_nodes &&
-            graph->nodes[index + 2]->op == GGML_OP_ROPE && graph->use_counts &&
+            graph->nodes[index + 2]->op == GGML_OP_ROPE && graph->nodes[index + 2]->type == GGML_TYPE_BF16 &&
+            graph->use_counts &&
             ggml_can_fuse(graph, index, {GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE})) {
             auto * mul = graph->nodes[index + 1];
             auto * rope = graph->nodes[index + 2];
@@ -407,7 +412,7 @@ static ggml_status graph_compute(ggml_backend_t backend, ggml_cgraph * graph) {
             }
         }
 #if defined(AM_XSAI) && defined(__riscv_vector)
-        if ((kv_mode & 1) && !pending_key && op->op == GGML_OP_ROPE && op->ne[1] == 8) {
+        if ((kv_mode & 1) && !pending_key && op->op == GGML_OP_ROPE && op->type == GGML_TYPE_BF16 && op->ne[1] == 8) {
             pending_key = cache_target(graph, index, false);
             if (pending_key) {
                 if (!rotate_key(nullptr, nullptr, op, pending_key)) {

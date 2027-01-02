@@ -100,7 +100,7 @@ bool supports_op(const ggml_tensor * op) {
                ids->ne[0] == rows->ne[1] && ggml_nrows(ids) == 1;
     }
 #if defined(AM_XSAI) && defined(__riscv_vector)
-    if (op->op == GGML_OP_ROPE) {
+    if (op->op == GGML_OP_ROPE && op->type == GGML_TYPE_BF16) {
         return compact(op, GGML_TYPE_BF16) && compact(op->src[0], GGML_TYPE_F32) &&
                compact(op->src[1], GGML_TYPE_I32) && op->ne[0] == 128 && op->ne[2] == 256 &&
                op->ne[3] == 1 && (op->ne[1] == 8 || op->ne[1] == 16) &&
@@ -368,7 +368,7 @@ bool weighted_norm(ggml_tensor * norm, ggml_tensor * mul) {
                      {mul->data, shape, xsai::DType::fp32()}, static_cast<float *>(mul->src[1]->data));
 }
 
-#if defined(AM_XSAI) && defined(__riscv_vector)
+#if defined(GGML_XSAI_FUSED_Q8) && defined(AM_XSAI) && defined(__riscv_vector)
 static void normalize_encode(const float *input, const float *weight, float *output, float epsilon,
                              int8_t *codes, float *scales, const float *sums) {
     constexpr size_t width = 1024;
@@ -639,14 +639,17 @@ bool compute_op(ggml_tensor * op) {
         for (int64_t row = 0; row < op->src[0]->ne[1]; ++row) {
             auto * dst = static_cast<uint16_t *>(op->data) + ids[row] * width;
             if (op->src[0]->type == GGML_TYPE_BF16) {
+                if (op->type != GGML_TYPE_BF16) {
+                    return false;
+                }
                 std::memcpy(dst, static_cast<const uint16_t *>(op->src[0]->data) + row * width, width * 2);
-            } else {
 #if defined(AM_XSAI) && defined(__riscv_vector)
+            } else if (op->type == GGML_TYPE_BF16) {
                 xsai::rvv::store_bf16(dst, static_cast<const float *>(op->src[0]->data) + row * width, width);
-#else
+#endif
+            } else {
                 ggml_fp32_to_fp16_row(static_cast<float *>(op->src[0]->data) + row * width,
                                       static_cast<ggml_fp16_t *>(op->data) + ids[row] * width, width);
-#endif
             }
         }
         return true;

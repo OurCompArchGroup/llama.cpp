@@ -61,6 +61,7 @@ static ggml_tensor * cache_target(const ggml_cgraph * graph, int index, bool val
     return update;
 }
 
+#ifdef GGML_XSAI_PROJECTIONS
 static bool project_value(ActivationCache & activation, ggml_tensor * product, ggml_tensor * target) {
     const xsai::QuantizedView weight{
         {product->src[0]->data, {1024, 1024}, xsai::DType::i8(), xsai::Layout::column_major(1024)},
@@ -69,6 +70,7 @@ static bool project_value(ActivationCache & activation, ggml_tensor * product, g
     return xsai::gemm_q8({activation.codes.data(), {256, 1024}}, {activation.scales.data(), {256}},
                          weight, output, {xsai::Backend::ame}) == xsai::Status::success;
 }
+#endif
 
 static bool rotate_key(ggml_tensor * norm, ggml_tensor * mul, ggml_tensor * rope, ggml_tensor * target) {
     auto destination = *rope;
